@@ -24,14 +24,14 @@ formattingSettings
 
 KufuliBuild.fixtureSettings
 
-def scala3 = "3.9.0-RC6"
-val boilerplate: ModuleID = "africa.shuwari" %% "boilerplate" % "0.14.0"
-val boilerplateEffect: ModuleID = "africa.shuwari" %% "boilerplate-effect" % "0.14.0"
-val boilerplateTestkit: ModuleID = "africa.shuwari" %% "boilerplate-testkit" % "0.14.0"
-val jsoniter: ModuleID = "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-core" % "2.40.1"
-val bouncycastle: ModuleID = "org.bouncycastle" % "bcprov-jdk18on" % "1.85.2"
-val munit: ModuleID = "org.scalameta" %% "munit" % "1.3.5"
-val `munit-cats-effect`: ModuleID = "org.typelevel" %% "munit-cats-effect" % "2.2.0"
+def scala3 = "3.9.0"
+val boilerplate: ModuleID = "africa.shuwari" %% "boilerplate" % "0.16.0"
+val boilerplateEffect: ModuleID = "africa.shuwari" %% "boilerplate-effect" % "0.16.0"
+val boilerplateTestkit: ModuleID = "africa.shuwari" %% "boilerplate-testkit" % "0.16.0"
+val jsoniter: ModuleID = "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-core" % "2.45.0"
+val bouncycastle: ModuleID = "org.bouncycastle" % "bcprov-jdk18on" % "1.87"
+val munit: ModuleID = "org.scalameta" %% "munit" % "1.3.6"
+val `munit-cats-effect`: ModuleID = "org.typelevel" %% "munit-cats-effect" % "2.2.1"
 
 def stubPublishGuard: List[Setting[?]] = List(publish / skip := true)
 
@@ -68,7 +68,8 @@ val `kufuli-jose` =
     .snxPlatform(
       Seq(scala3),
       Seq.empty[VirtualAxis],
-      (p: Project) => p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.native(scala3))
+      (p: Project) =>
+        p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.snxNative(scala3))
     )
 
 val `kufuli-password` =
@@ -96,7 +97,7 @@ val `kufuli-password` =
         p.settings(
           NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc ++
             NativePlatformPlugin.exportArgon2 ++ NativePlatformPlugin.provisionArgon2
-        ).dependsOn(kufuli.native(scala3))
+        ).dependsOn(kufuli.snxNative(scala3))
     )
 
 val `kufuli-x509` =
@@ -112,7 +113,8 @@ val `kufuli-x509` =
     .snxPlatform(
       Seq(scala3),
       Seq.empty[VirtualAxis],
-      (p: Project) => p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.native(scala3))
+      (p: Project) =>
+        p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.snxNative(scala3))
     )
 
 val `kufuli-tests` =
@@ -165,10 +167,10 @@ val `kufuli-tests` =
               NativePlatformPlugin.provisionArgon2 ++ testDir("kat") ++ testDir("misuse")
           )
           .dependsOn(
-            kufuli.native(scala3),
-            `kufuli-jose`.native(scala3),
-            `kufuli-x509`.native(scala3),
-            `kufuli-password`.native(scala3)
+            kufuli.snxNative(scala3),
+            `kufuli-jose`.snxNative(scala3),
+            `kufuli-x509`.snxNative(scala3),
+            `kufuli-password`.snxNative(scala3)
           )
     )
 
@@ -199,13 +201,14 @@ val `kufuli-native` =
   projectMatrix
     .in(file(".native"))
     .snxPlatform(Seq(scala3))
-    .defaultAxes(VirtualAxis.native, VirtualAxis.scalaABIVersion(scala3))
+    .defaultAxes(SNX.axis, VirtualAxis.scalaABIVersion(scala3))
     .settings(publish / skip := true)
     .aggregate(kufuli, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
 
 def jsSettings: List[Setting[?]] = List(
-  scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.ESModule) }
-) ++ (if (sys.env.get("KUFULI_RELEASE_GATE").contains("true")) List(Test / scalaJSStage := FullOptStage) else Nil)
+  scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.ESModule) },
+  Test / scalaJSStage := (if (KufuliBuild.optimisation.value == KufuliBuild.Optimisation.Full) FullOptStage else FastOptStage)
+)
 
 def jsNodeSourceDirs: List[Setting[?]] = List(
   Compile / unmanagedSourceDirectories += (Compile / sourceDirectory).value / "scalajs-node",
@@ -313,9 +316,14 @@ def compilerOptions = baseCompilerOptions ++ List(
 // the shape every assertion message in the suites is built from.
 def testCompilerOptions = compilerOptions.filterNot(_ == "-Wall")
 
+// Scala.js and Scala Native link from their own IR and Java library, so only a JVM row emits class files.
+def javaOutput: Def.Initialize[List[String]] = Def.setting {
+  if (virtualAxes.value.contains(VirtualAxis.jvm)) List("-java-output-version:25") else Nil
+}
+
 def compilerSettings = List(
-  Compile / compile / scalacOptions ++= compilerOptions,
-  Test / compile / scalacOptions ++= testCompilerOptions,
+  Compile / compile / scalacOptions ++= compilerOptions ++ javaOutput.value,
+  Test / compile / scalacOptions ++= testCompilerOptions ++ javaOutput.value,
   Compile / doc / scalacOptions := Nil,
   Test / doc / scalacOptions := Nil
 ) ++ scalafixSourceSettings

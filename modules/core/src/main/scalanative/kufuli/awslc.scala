@@ -28,7 +28,9 @@ package kufuli
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.Read
 import boilerplate.Slice
+import boilerplate.Write
 import boilerplate.effect.Eff
 import boilerplate.effect.UEff
 import boilerplate.nullable.option
@@ -305,7 +307,7 @@ private[kufuli] object awslc:
 
   // An export hands the caller a copy by contract; the transient between the carrier and that copy
   // is not part of it.
-  private def exported(s: Slice): IArray[Byte] =
+  private def exported(s: Slice[Read]): IArray[Byte] =
     val bytes = s.toArray
     try IArray.from(bytes)
     finally Slice.of(bytes).wipe()
@@ -318,8 +320,8 @@ private[kufuli] object awslc:
     try f(handle)
     finally kufuli_pkey_free(handle)
 
-  private def parsePub(der: Slice): Ptr[Byte] = kufuli_pkey_from_spki(der.unsafePtr, der.length.toCSize)
-  private def parsePriv(der: Slice): Ptr[Byte] = kufuli_pkey_from_pkcs8(der.unsafePtr, der.length.toCSize)
+  private def parsePub(der: Slice[Read]): Ptr[Byte] = kufuli_pkey_from_spki(der.unsafePtr, der.length.toCSize)
+  private def parsePriv(der: Slice[Read]): Ptr[Byte] = kufuli_pkey_from_pkcs8(der.unsafePtr, der.length.toCSize)
 
   // Validate a parsed handle and store its canonical encoding as the key's bytes. aws-lc infers the
   // family from the encoding and one EC handle serves every curve, so the canonical encoding's own
@@ -343,15 +345,15 @@ private[kufuli] object awslc:
     else Left(Refused)
 
   private[kufuli] val random: Random = new Random:
-    private[kufuli] def bytes(n: Int): UEff[Slice] = op {
+    private[kufuli] def bytes(n: Int): UEff[Slice[Write]] = op {
       val b = new Array[Byte](n)
       require1(kufuli_random_bytes(Slice.of(b).unsafePtr, n.toCSize))
       Slice.of(b)
     }
-    private[kufuli] def fill(dst: Slice): UEff[Unit] = op(require1(kufuli_random_bytes(dst.unsafePtr, dst.length.toCSize)))
+    private[kufuli] def fill(dst: Slice[Write]): UEff[Unit] = op(require1(kufuli_random_bytes(dst.unsafePtr, dst.length.toCSize)))
 
   private def aeadOf[A <: AeadAlgorithm](spec: AeadSpec[A], alg: CInt): AEAD[A] = new AEAD[A]:
-    private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice, plaintext: Slice): UEff[Slice] = op {
+    private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], plaintext: Slice[Read]): UEff[Slice[Write]] = op {
       key.material { k =>
         val ctx = kufuli_aead_new(alg, k.unsafePtr, k.length.toCSize)
         requirePresent(ctx)
@@ -374,34 +376,35 @@ private[kufuli] object awslc:
         end try
       }
     }
-    private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice, ciphertext: Slice): Eff[AuthFailed, Slice] = opE {
-      key.material { k =>
-        val ctx = kufuli_aead_new(alg, k.unsafePtr, k.length.toCSize)
-        requirePresent(ctx)
-        try
-          collectE(math.max(0, ciphertext.length - spec.tagLength), AuthFailed) { (o, l) =>
-            kufuli_aead_open(
-              ctx,
-              o,
-              l,
-              math.max(0, ciphertext.length - spec.tagLength).toCSize,
-              Slice.of(nonce.repr).unsafePtr,
-              spec.nonceLength.toCSize,
-              ciphertext.unsafePtr,
-              ciphertext.length.toCSize,
-              aad.unsafePtr,
-              aad.length.toCSize
-            )
-          }.map(Slice.of(_))
-        finally kufuli_aead_free(ctx)
-        end try
+    private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], ciphertext: Slice[Read]): Eff[AuthFailed, Slice[Write]] =
+      opE {
+        key.material { k =>
+          val ctx = kufuli_aead_new(alg, k.unsafePtr, k.length.toCSize)
+          requirePresent(ctx)
+          try
+            collectE(math.max(0, ciphertext.length - spec.tagLength), AuthFailed) { (o, l) =>
+              kufuli_aead_open(
+                ctx,
+                o,
+                l,
+                math.max(0, ciphertext.length - spec.tagLength).toCSize,
+                Slice.of(nonce.repr).unsafePtr,
+                spec.nonceLength.toCSize,
+                ciphertext.unsafePtr,
+                ciphertext.length.toCSize,
+                aad.unsafePtr,
+                aad.length.toCSize
+              )
+            }.map(Slice.of(_))
+          finally kufuli_aead_free(ctx)
+          end try
+        }
       }
-    }
 
   // One const EVP_AEAD_CTX for the engine's lifetime (aws-lc documents these AEADs concurrent-safe);
   // the ctx is zeroised and freed at release.
   final private class AeadEngine[A <: AeadAlgorithm](ctx: Ptr[Byte]) extends Cipher.Engine[A]:
-    private[kufuli] def encrypt(dst: Slice, src: Slice, aad: Slice, nonce: Slice): Int =
+    private[kufuli] def encrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Int =
       val lenP = stackalloc[CSize]()
       require1(
         kufuli_aead_seal(ctx,
@@ -418,7 +421,7 @@ private[kufuli] object awslc:
       )
       (!lenP).toInt
     end encrypt
-    private[kufuli] def decrypt(dst: Slice, src: Slice, aad: Slice, nonce: Slice): Either[AuthFailed, Int] =
+    private[kufuli] def decrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Either[AuthFailed, Int] =
       val lenP = stackalloc[CSize]()
       if kufuli_aead_open(ctx,
                           dst.unsafePtr,
@@ -454,9 +457,9 @@ private[kufuli] object awslc:
   // leading half of HMAC over aad || iv || ct || AL (AL = the 64-bit big-endian aad bit length).
   // Both take the key as a Slice so a composite key can be halved by view: `drop` advances the
   // interior pointer, which is what a borrowed carrier reaches C as.
-  private def hmacRaw(md: CInt, key: Slice, data: Array[Byte]): Array[Byte] =
+  private def hmacRaw(md: CInt, key: Slice[Read], data: Array[Byte]): Array[Byte] =
     collect(64)((o, l) => kufuli_hmac(md, key.unsafePtr, key.length.toCSize, Slice.of(data).unsafePtr, data.length.toCSize, o, l))
-  private def aesCbc(encrypt: Boolean, key: Slice, iv: Array[Byte], in: Array[Byte]): Option[Array[Byte]] =
+  private def aesCbc(encrypt: Boolean, key: Slice[Read], iv: Array[Byte], in: Array[Byte]): Option[Array[Byte]] =
     collectE(in.length + 16, ())((o, l) =>
       kufuli_aes_cbc(
         if encrypt then 1 else 0,
@@ -472,13 +475,13 @@ private[kufuli] object awslc:
     ).toOption
 
   private def cbcHs[A <: AeadAlgorithm](spec: AeadSpec[A], md: CInt): AEAD[A] = new AEAD[A]:
-    private def macTag(macKey: Slice, iv: Array[Byte], aad: Slice, ct: Array[Byte]): Array[Byte] =
+    private def macTag(macKey: Slice[Read], iv: Array[Byte], aad: Slice[Read], ct: Array[Byte]): Array[Byte] =
       val al = new Array[Byte](8)
       Slice.of(al).writeBE[Long](0, aad.length.toLong * 8)
       hmacRaw(md, macKey, aad.toArray ++ iv ++ ct ++ al).take(spec.tagLength)
     // Both halves are windows onto the borrowed carrier, so the composite key is never copied out
     // and there is nothing to erase on the way back.
-    private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice, plaintext: Slice): UEff[Slice] = op {
+    private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], plaintext: Slice[Read]): UEff[Slice[Write]] = op {
       key.material { k =>
         val half = k.length / 2
         val iv = nonce.repr
@@ -489,29 +492,30 @@ private[kufuli] object awslc:
         Slice.of(ct ++ macTag(k.take(half), iv, aad, ct))
       }
     }
-    private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice, ciphertext: Slice): Eff[AuthFailed, Slice] = opE {
-      key.material { k =>
-        val half = k.length / 2
-        val iv = nonce.repr
-        val whole = ciphertext.toArray
-        if whole.length < spec.tagLength then Left(AuthFailed)
-        else
-          val ct = whole.take(whole.length - spec.tagLength)
-          val tag = whole.drop(whole.length - spec.tagLength)
-          if !Slice.of(macTag(k.take(half), iv, aad, ct)).constantTimeEquals(Slice.of(tag)) then Left(AuthFailed)
-          else aesCbc(encrypt = false, k.drop(half), iv, ct).map(Slice.of(_)).toRight(AuthFailed)
+    private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], ciphertext: Slice[Read]): Eff[AuthFailed, Slice[Write]] =
+      opE {
+        key.material { k =>
+          val half = k.length / 2
+          val iv = nonce.repr
+          val whole = ciphertext.toArray
+          if whole.length < spec.tagLength then Left(AuthFailed)
+          else
+            val ct = whole.take(whole.length - spec.tagLength)
+            val tag = whole.drop(whole.length - spec.tagLength)
+            if !Slice.of(macTag(k.take(half), iv, aad, ct)).constantTimeEquals(Slice.of(tag)) then Left(AuthFailed)
+            else aesCbc(encrypt = false, k.drop(half), iv, ct).map(Slice.of(_)).toRight(AuthFailed)
+        }
       }
-    }
 
   private def macOf[H <: MacAlgorithm](md: CInt): MAC[H] = new MAC[H]:
-    private[kufuli] def sign(key: SecretKey[H], data: Slice): UEff[Signature[H]] = op {
+    private[kufuli] def sign(key: SecretKey[H], data: Slice[Read]): UEff[Signature[H]] = op {
       key.material { k =>
         Signature.unsafe[H](collect(64)((o, l) => kufuli_hmac(md, k.unsafePtr, k.length.toCSize, data.unsafePtr, data.length.toCSize, o, l)))
       }
     }
 
   private def edSigner: Signing[Ed25519] = new Signing[Ed25519]:
-    private[kufuli] def sign(key: PrivateKey[Ed25519], data: Slice, scheme: Scheme[Ed25519]): UEff[Signature[Ed25519]] = op {
+    private[kufuli] def sign(key: PrivateKey[Ed25519], data: Slice[Read], scheme: Scheme[Ed25519]): UEff[Signature[Ed25519]] = op {
       key.material { der =>
         withHandle(parsePriv(der)) { h =>
           Signature.unsafe[Ed25519](
@@ -523,7 +527,7 @@ private[kufuli] object awslc:
   private def edVerifier: Verifying[Ed25519] = new Verifying[Ed25519]:
     private[kufuli] def verify(
       key: PublicKey[Ed25519],
-      data: Slice,
+      data: Slice[Read],
       sig: Signature[Ed25519],
       scheme: Scheme[Ed25519]): Eff[SignatureRejected, Unit] =
       opE {
@@ -541,7 +545,7 @@ private[kufuli] object awslc:
       }
 
   private def ecSigner[C <: EcCurve](fieldLength: Int): Signing[C] = new Signing[C]:
-    private[kufuli] def sign(key: PrivateKey[C], data: Slice, scheme: Scheme[C]): UEff[Signature[C]] = op {
+    private[kufuli] def sign(key: PrivateKey[C], data: Slice[Read], scheme: Scheme[C]): UEff[Signature[C]] = op {
       val h = scheme.runtimeChecked match
         case ECDSA(hash) => mdCode(hash)
       key.material { der =>
@@ -554,16 +558,17 @@ private[kufuli] object awslc:
       }
     }
   private def ecVerifier[C <: EcCurve]: Verifying[C] = new Verifying[C]:
-    private[kufuli] def verify(key: PublicKey[C], data: Slice, sig: Signature[C], scheme: Scheme[C]): Eff[SignatureRejected, Unit] = opE {
-      val h = scheme.runtimeChecked match
-        case ECDSA(hash) => mdCode(hash)
-      val derSig = Signature.ecdsaRawToDer(sig.repr)
-      withHandle(parsePub(Slice.of(keyBytes(key.repr)))) { pkey =>
-        val ok =
-          kufuli_pkey_verify(pkey, SchemeEcdsa, h, data.unsafePtr, data.length.toCSize, Slice.of(derSig).unsafePtr, derSig.length.toCSize)
-        if ok == 1 then Right(()) else Left(SignatureRejected)
+    private[kufuli] def verify(key: PublicKey[C], data: Slice[Read], sig: Signature[C], scheme: Scheme[C]): Eff[SignatureRejected, Unit] =
+      opE {
+        val h = scheme.runtimeChecked match
+          case ECDSA(hash) => mdCode(hash)
+        val derSig = Signature.ecdsaRawToDer(sig.repr)
+        withHandle(parsePub(Slice.of(keyBytes(key.repr)))) { pkey =>
+          val ok =
+            kufuli_pkey_verify(pkey, SchemeEcdsa, h, data.unsafePtr, data.length.toCSize, Slice.of(derSig).unsafePtr, derSig.length.toCSize)
+          if ok == 1 then Right(()) else Left(SignatureRejected)
+        }
       }
-    }
 
   private def rsaScheme(scheme: Scheme[RSA]): (scheme: CInt, md: CInt) = scheme.runtimeChecked match
     case RsaPss(hash)   => (scheme = SchemeRsaPss, md = mdCode(hash))
@@ -573,7 +578,7 @@ private[kufuli] object awslc:
   // length is a sufficient capacity at any key size - where a fixed buffer would cap the modulus
   // this backend accepts.
   private def rsaSigner: Signing[RSA] = new Signing[RSA]:
-    private[kufuli] def sign(key: PrivateKey[RSA], data: Slice, scheme: Scheme[RSA]): UEff[Signature[RSA]] = op {
+    private[kufuli] def sign(key: PrivateKey[RSA], data: Slice[Read], scheme: Scheme[RSA]): UEff[Signature[RSA]] = op {
       val rsa = rsaScheme(scheme)
       key.material { der =>
         val capacity = der.length
@@ -587,7 +592,11 @@ private[kufuli] object awslc:
       }
     }
   private def rsaVerifier: Verifying[RSA] = new Verifying[RSA]:
-    private[kufuli] def verify(key: PublicKey[RSA], data: Slice, sig: Signature[RSA], scheme: Scheme[RSA]): Eff[SignatureRejected, Unit] =
+    private[kufuli] def verify(
+      key: PublicKey[RSA],
+      data: Slice[Read],
+      sig: Signature[RSA],
+      scheme: Scheme[RSA]): Eff[SignatureRejected, Unit] =
       opE {
         val rsa = rsaScheme(scheme)
         withHandle(parsePub(Slice.of(keyBytes(key.repr)))) { pkey =>
@@ -659,7 +668,7 @@ private[kufuli] object awslc:
     }
 
   private def wrapOf[W <: WrapAlgorithm](padded: Boolean): Wrap[W] = new Wrap[W]:
-    private[kufuli] def wrap(kek: SecretKey[W], target: Slice): UEff[Slice] = op {
+    private[kufuli] def wrap(kek: SecretKey[W], target: Slice[Read]): UEff[Slice[Write]] = op {
       kek.material { k =>
         Slice.of(
           collect(target.length + 16)((o, l) =>
@@ -676,7 +685,7 @@ private[kufuli] object awslc:
         )
       }
     }
-    private[kufuli] def unwrap(kek: SecretKey[W], wrapped: Slice): Eff[UnwrapFailed, Slice] = opE {
+    private[kufuli] def unwrap(kek: SecretKey[W], wrapped: Slice[Read]): Eff[UnwrapFailed, Slice[Write]] = opE {
       kek.material { k =>
         collectE(wrapped.length, UnwrapFailed)((o, l) =>
           kufuli_aes_unwrap(o,
@@ -693,12 +702,12 @@ private[kufuli] object awslc:
     }
 
   private[kufuli] val kdf: KDF = new KDF:
-    private[kufuli] def extract(hash: Sha2, salt: Slice, ikm: Slice): UEff[PRK] = op {
+    private[kufuli] def extract(hash: Sha2, salt: Slice[Read], ikm: Slice[Read]): UEff[PRK] = op {
       PRK.unsafe(
         collect(64)((o, l) => kufuli_hkdf_extract(o, l, mdCode(hash), salt.unsafePtr, salt.length.toCSize, ikm.unsafePtr, ikm.length.toCSize))
       )
     }
-    private[kufuli] def expand(hash: Sha2, prk: PRK, info: Slice, length: Int): UEff[Slice] = op {
+    private[kufuli] def expand(hash: Sha2, prk: PRK, info: Slice[Read], length: Int): UEff[Slice[Write]] = op {
       prk.read { p =>
         val out = new Array[Byte](length)
         require1(
@@ -714,24 +723,25 @@ private[kufuli] object awslc:
         Slice.of(out)
       }
     }
-    private[kufuli] def pbkdf2(hash: Sha2, password: Slice, salt: Slice, iterations: Int, length: Int): UEff[Slice] = blockingOp {
-      val out = new Array[Byte](length)
-      require1(
-        kufuli_pbkdf2(Slice.of(out).unsafePtr,
-                      length.toCSize,
-                      mdCode(hash),
-                      password.unsafePtr,
-                      password.length.toCSize,
-                      salt.unsafePtr,
-                      salt.length.toCSize,
-                      iterations.toUInt
+    private[kufuli] def pbkdf2(hash: Sha2, password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int): UEff[Slice[Write]] =
+      blockingOp {
+        val out = new Array[Byte](length)
+        require1(
+          kufuli_pbkdf2(Slice.of(out).unsafePtr,
+                        length.toCSize,
+                        mdCode(hash),
+                        password.unsafePtr,
+                        password.length.toCSize,
+                        salt.unsafePtr,
+                        salt.length.toCSize,
+                        iterations.toUInt
+          )
         )
-      )
-      Slice.of(out)
-    }
+        Slice.of(out)
+      }
 
   private def hashOf[D <: HashAlgorithm](md: CInt, length: Int): Hash[D] = new Hash[D]:
-    private[kufuli] def digest(data: Slice): UEff[Digest] = op {
+    private[kufuli] def digest(data: Slice[Read]): UEff[Digest] = op {
       val out = new Array[Byte](length)
       require1(kufuli_digest(md, data.unsafePtr, data.length.toCSize, Slice.of(out).unsafePtr))
       Digest.unsafe(out)
@@ -746,7 +756,7 @@ private[kufuli] object awslc:
         }))(ctx => IO(kufuli_hasher_free(ctx)))
         .map(ctx =>
           new Hasher:
-            def update(data: Slice): Unit = require1(kufuli_hasher_update(ctx, data.unsafePtr, data.length.toCSize))
+            def update(data: Slice[Read]): Unit = require1(kufuli_hasher_update(ctx, data.unsafePtr, data.length.toCSize))
             def digest: Digest =
               val out = new Array[Byte](length)
               require1(kufuli_hasher_digest(ctx, Slice.of(out).unsafePtr))
@@ -754,7 +764,7 @@ private[kufuli] object awslc:
         )
 
   private[kufuli] val oaep: OAEP = new OAEP:
-    private[kufuli] def encrypt(key: PublicKey[RSA], plaintext: Slice, scheme: RsaOaep): UEff[Slice] = op {
+    private[kufuli] def encrypt(key: PublicKey[RSA], plaintext: Slice[Read], scheme: RsaOaep): UEff[Slice[Write]] = op {
       val spki = keyBytes(key.repr)
       val capacity = spki.length
       withHandle(parsePub(Slice.of(spki))) { pkey =>
@@ -765,7 +775,7 @@ private[kufuli] object awslc:
         )
       }
     }
-    private[kufuli] def decrypt(key: PrivateKey[RSA], ciphertext: Slice, scheme: RsaOaep): Eff[AuthFailed, Slice] = opE {
+    private[kufuli] def decrypt(key: PrivateKey[RSA], ciphertext: Slice[Read], scheme: RsaOaep): Eff[AuthFailed, Slice[Write]] = opE {
       key.material { der =>
         val capacity = der.length
         withHandle(parsePriv(der)) { pkey =>
@@ -797,14 +807,14 @@ private[kufuli] object awslc:
       val kp = genPkey(PkeyEd25519, 0)
       KeyPair(PublicKey.unsafe(keyRepr(kp.pub)), PrivateKey.unsafe(kp.priv))
     }
-    private[kufuli] def fromRaw(bytes: Slice): Eff[Refused, PublicKey[Ed25519]] =
+    private[kufuli] def fromRaw(bytes: Slice[Read]): Eff[Refused, PublicKey[Ed25519]] =
       opE(
         storePub(kufuli_pkey_from_raw_public(PkeyEd25519, bytes.unsafePtr, bytes.length.toCSize), SpkiMax, DER.Alg.Ed)
           .map(b => PublicKey.unsafe(keyRepr(b)))
       )
-    private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[Ed25519]] =
+    private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[Ed25519]] =
       opE(storePub(parsePub(der), SpkiMax, DER.Alg.Ed).map(b => PublicKey.unsafe(keyRepr(b))))
-    private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[Ed25519]] =
+    private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[Ed25519]] =
       opE(storePriv(parsePriv(der), Pkcs8Max, DER.Alg.Ed).map(PrivateKey.unsafe))
     private[kufuli] def raw(key: PublicKey[Ed25519]): Eff[KeyNotExportable, IArray[Byte]] =
       op(
@@ -819,14 +829,14 @@ private[kufuli] object awslc:
       val kp = genPkey(PkeyX25519, 0)
       KeyPair(PublicKey.unsafe(keyRepr(kp.pub)), PrivateKey.unsafe(kp.priv))
     }
-    private[kufuli] def fromRaw(bytes: Slice): Eff[Refused, PublicKey[X25519]] =
+    private[kufuli] def fromRaw(bytes: Slice[Read]): Eff[Refused, PublicKey[X25519]] =
       opE(
         storePub(kufuli_pkey_from_raw_public(PkeyX25519, bytes.unsafePtr, bytes.length.toCSize), SpkiMax, DER.Alg.X)
           .map(b => PublicKey.unsafe(keyRepr(b)))
       )
-    private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[X25519]] =
+    private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[X25519]] =
       opE(storePub(parsePub(der), SpkiMax, DER.Alg.X).map(b => PublicKey.unsafe(keyRepr(b))))
-    private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[X25519]] =
+    private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[X25519]] =
       opE(storePriv(parsePriv(der), Pkcs8Max, DER.Alg.X).map(PrivateKey.unsafe))
     private[kufuli] def raw(key: PublicKey[X25519]): Eff[KeyNotExportable, IArray[Byte]] =
       op(
@@ -842,13 +852,13 @@ private[kufuli] object awslc:
       val kp = genPkey(tpe, 0)
       KeyPair(PublicKey.unsafe(keyRepr(kp.pub)), PrivateKey.unsafe(kp.priv))
     }
-    private[kufuli] def fromSec1(point: Slice): Eff[Refused, PublicKey[C]] = opE {
+    private[kufuli] def fromSec1(point: Slice[Read]): Eff[Refused, PublicKey[C]] = opE {
       val h = kufuli_pkey_from_ec_point(tpe, point.unsafePtr, point.length.toCSize)
       if present(h) then storePub(h, SpkiMax, curve).map(b => PublicKey.unsafe(keyRepr(b))) else Left(Refused)
     }
-    private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[C]] =
+    private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[C]] =
       opE(storePub(parsePub(der), SpkiMax, curve).map(b => PublicKey.unsafe(keyRepr(b))))
-    private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[C]] =
+    private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[C]] =
       opE(storePriv(parsePriv(der), Pkcs8Max, curve).map(PrivateKey.unsafe))
     private[kufuli] def sec1(key: PublicKey[C]): Eff[KeyNotExportable, IArray[Byte]] =
       op(
@@ -865,15 +875,15 @@ private[kufuli] object awslc:
       val kp = genPkey(PkeyRsa, size.bits)
       KeyPair(PublicKey.unsafe(keyRepr(kp.pub)), PrivateKey.unsafe(kp.priv))
     }
-    private[kufuli] def fromComponents(modulus: Slice, exponent: Slice): Eff[Refused, PublicKey[RSA]] = opE {
+    private[kufuli] def fromComponents(modulus: Slice[Read], exponent: Slice[Read]): Eff[Refused, PublicKey[RSA]] = opE {
       storePub(kufuli_pkey_from_rsa_components(modulus.unsafePtr, modulus.length.toCSize, exponent.unsafePtr, exponent.length.toCSize),
                SpkiMax,
                DER.Alg.Rsa
       ).map(b => PublicKey.unsafe(keyRepr(b)))
     }
-    private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[RSA]] =
+    private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[RSA]] =
       opE(storePub(parsePub(der), SpkiMax, DER.Alg.Rsa).map(b => PublicKey.unsafe(keyRepr(b))))
-    private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[RSA]] =
+    private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[RSA]] =
       opE(storePriv(parsePriv(der), Pkcs8Max, DER.Alg.Rsa).map(PrivateKey.unsafe))
     private[kufuli] def components(key: PublicKey[RSA]): Eff[KeyNotExportable, RSA.Components] = op {
       val spki = keyBytes(key.repr)
@@ -902,14 +912,14 @@ private[kufuli] object awslc:
       )
       KeyPair(PublicKey.unsafe(keyRepr(pubBuf.take((!pubLen).toInt))), PrivateKey.unsafe(priv))
     }
-    private[kufuli] def fromRaw(bytes: Slice): Eff[Refused, PublicKey[K]] = opE {
+    private[kufuli] def fromRaw(bytes: Slice[Read]): Eff[Refused, PublicKey[K]] = opE {
       // FIPS 203 section 7.2's encapsulation-key check: a peer key is adversarial input, so it
       // belongs in the typed channel at import rather than in a failure inside encapsulation.
       if kufuli_kem_public_valid(kem, bytes.unsafePtr, bytes.length.toCSize) != 1 then Left(Refused)
       else Right(PublicKey.unsafe(keyRepr(bytes.toArray)))
     }
     private[kufuli] def raw(key: PublicKey[K]): Eff[KeyNotExportable, IArray[Byte]] = op(IArray.from(keyBytes(key.repr)))
-    private[kufuli] def fromSeed(seed: Slice): Eff[InvalidKey, KeyPair[PublicKey[K], PrivateKey[K]]] = opE {
+    private[kufuli] def fromSeed(seed: Slice[Read]): Eff[InvalidKey, KeyPair[PublicKey[K], PrivateKey[K]]] = opE {
       if seed.length != 64 then Left(InvalidKey.WrongLength(64, seed.length))
       else
         val pubBuf = new Array[Byte](spec.publicKeyLength)

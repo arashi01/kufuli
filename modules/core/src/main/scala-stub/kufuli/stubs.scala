@@ -25,7 +25,9 @@ package kufuli
 
 import java.util.concurrent.atomic.AtomicLong
 
+import boilerplate.Read
 import boilerplate.Slice
+import boilerplate.Write
 import boilerplate.effect.Eff
 
 private[kufuli] object stubs:
@@ -37,13 +39,13 @@ private[kufuli] object stubs:
     b ^ (b >>> 31)
 
   // Deterministic `len` bytes sensitive to every input byte.
-  private def mix(len: Int)(parts: Slice*): Array[Byte] =
+  private def mix(len: Int)(parts: Slice[Read]*): Array[Byte] =
     val seed = parts.foldLeft(0xcbf29ce484222325L) { (h, s) =>
       (0 until s.length).foldLeft(h)((h2, i) => (h2 ^ (s(i) & 0xff)) * 0x100000001b3L)
     }
     Array.tabulate(len)(i => (splitmix(seed + i) & 0xff).toByte)
 
-  private def xorBytes(a: Slice, b: Slice): Array[Byte] =
+  private def xorBytes(a: Slice[Read], b: Slice[Read]): Array[Byte] =
     Array.tabulate(math.min(a.length, b.length))(i => (a(i) ^ b(i)).toByte)
 
   private def schemeTag(s: Scheme[?]): Array[Byte] = s match
@@ -62,7 +64,8 @@ private[kufuli] object stubs:
   // Ciphertext = plaintext ++ tag where the tag mixes key, nonce, aad, and payload - so
   // round-trips are real byte equalities and ANY input difference (tampered ciphertext, wrong
   // key/nonce/aad - including the authenticated box header) fails authentication.
-  private def sealBytes[A <: AeadAlgorithm](spec: AeadSpec[A])(key: SecretKey[A], nonce: Array[Byte], aad: Slice, pt: Slice): Array[Byte] =
+  private def sealBytes[A <: AeadAlgorithm](
+    spec: AeadSpec[A])(key: SecretKey[A], nonce: Array[Byte], aad: Slice[Read], pt: Slice[Read]): Array[Byte] =
     val tag = key.material(k => mix(spec.tagLength)(k, Slice.of(nonce), aad, pt))
     val out = new Array[Byte](pt.length + spec.tagLength)
     val _ = pt.copyInto(Slice.of(out))
@@ -71,30 +74,30 @@ private[kufuli] object stubs:
   private def openBytes[A <: AeadAlgorithm](spec: AeadSpec[A])(
     key: SecretKey[A],
     nonce: Array[Byte],
-    aad: Slice,
-    ct: Slice
-  ): Either[AuthFailed, Slice] =
+    aad: Slice[Read],
+    ct: Slice[Read]
+  ): Either[AuthFailed, Slice[Write]] =
     if ct.length < spec.tagLength then Left(AuthFailed)
     else
       val payload = ct.take(ct.length - spec.tagLength)
       val expected = key.material(k => mix(spec.tagLength)(k, Slice.of(nonce), aad, payload))
-      if Slice.of(expected).constantTimeEquals(ct.drop(payload.length)) then Right(payload) else Left(AuthFailed)
+      if Slice.of(expected).constantTimeEquals(ct.drop(payload.length)) then Right(Slice.of(payload.toArray)) else Left(AuthFailed)
 
   private[kufuli] def aead[A <: AeadAlgorithm](spec: AeadSpec[A]): AEAD[A] = new:
-    private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice, plaintext: Slice) =
+    private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], plaintext: Slice[Read]) =
       Eff.suspend(Slice.of(sealBytes(spec)(key, nonce.repr, aad, plaintext)))
-    private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice, ciphertext: Slice) =
+    private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], ciphertext: Slice[Read]) =
       Eff.delay(openBytes(spec)(key, nonce.repr, aad, ciphertext))
 
   private[kufuli] def mac[H <: MacAlgorithm](spec: MacSpec[H]): MAC[H] = new:
-    private[kufuli] def sign(key: SecretKey[H], data: Slice) =
+    private[kufuli] def sign(key: SecretKey[H], data: Slice[Read]) =
       Eff.suspend(Signature.unsafe(key.material(k => mix(spec.outLength)(k, data))))
 
   private[kufuli] def signerOf[A <: SignatureAlgorithm](len: Int): Signing[A] = new:
-    private[kufuli] def sign(key: PrivateKey[A], data: Slice, scheme: Scheme[A]) =
+    private[kufuli] def sign(key: PrivateKey[A], data: Slice[Read], scheme: Scheme[A]) =
       Eff.suspend(Signature.unsafe[A](key.material(k => mix(len)(k, data, Slice.of(schemeTag(scheme))))))
   private[kufuli] def verifierOf[A <: SignatureAlgorithm](len: Int): Verifying[A] = new:
-    private[kufuli] def verify(key: PublicKey[A], data: Slice, sig: Signature[A], scheme: Scheme[A]) =
+    private[kufuli] def verify(key: PublicKey[A], data: Slice[Read], sig: Signature[A], scheme: Scheme[A]) =
       Eff.defer {
         val expected = mix(len)(Slice.of(keyBytes(key.repr)), data, Slice.of(schemeTag(scheme)))
         Eff.raiseUnless(Slice.of(expected).constantTimeEquals(Slice.of(sig.repr)))(SignatureRejected)
@@ -106,7 +109,7 @@ private[kufuli] object stubs:
       Eff.suspend(SharedSecret.unsafe(priv.material(p => xorBytes(p, Slice.of(keyBytes(pub.repr))))))
 
   private[kufuli] def wrapOf[W <: WrapAlgorithm]: Wrap[W] = new:
-    private[kufuli] def wrap(kek: SecretKey[W], target: Slice) =
+    private[kufuli] def wrap(kek: SecretKey[W], target: Slice[Read]) =
       Eff.suspend {
         kek.material { k =>
           val body = xorBytes(target, Slice.of(mix(target.length)(k)))
@@ -117,7 +120,7 @@ private[kufuli] object stubs:
           Slice.of(out)
         }
       }
-    private[kufuli] def unwrap(kek: SecretKey[W], wrapped: Slice) =
+    private[kufuli] def unwrap(kek: SecretKey[W], wrapped: Slice[Read]) =
       Eff.defer {
         kek.material { k =>
           if wrapped.length < 8 then Eff.fail(UnwrapFailed)
@@ -130,36 +133,36 @@ private[kufuli] object stubs:
       }
 
   private[kufuli] def kdf: KDF = new:
-    private[kufuli] def extract(hash: Sha2, salt: Slice, ikm: Slice) =
+    private[kufuli] def extract(hash: Sha2, salt: Slice[Read], ikm: Slice[Read]) =
       Eff.suspend(PRK.unsafe(mix(hash.length)(salt, ikm)))
-    private[kufuli] def expand(hash: Sha2, prk: PRK, info: Slice, length: Int) =
+    private[kufuli] def expand(hash: Sha2, prk: PRK, info: Slice[Read], length: Int) =
       Eff.suspend(prk.read(p => Slice.of(mix(length)(p, info))))
-    private[kufuli] def pbkdf2(hash: Sha2, password: Slice, salt: Slice, iterations: Int, length: Int) =
+    private[kufuli] def pbkdf2(hash: Sha2, password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int) =
       Eff.suspend(Slice.of(mix(length)(password, salt, Slice.of(Array(iterations.toByte)))))
 
   private[kufuli] def hash[D <: HashAlgorithm](spec: HashSpec[D]): Hash[D] = new:
-    private[kufuli] def digest(data: Slice) = Eff.suspend(Digest.unsafe(mix(spec.length)(data)))
+    private[kufuli] def digest(data: Slice[Read]) = Eff.suspend(Digest.unsafe(mix(spec.length)(data)))
 
   private[kufuli] def oaep: OAEP = new:
-    private[kufuli] def encrypt(key: PublicKey[RSA], plaintext: Slice, scheme: RsaOaep) = Eff.suspend {
+    private[kufuli] def encrypt(key: PublicKey[RSA], plaintext: Slice[Read], scheme: RsaOaep) = Eff.suspend {
       val hdr = mix(16)(Slice.of(keyBytes(key.repr)), Slice.of(Array(scheme.hash.length.toByte)))
       val out = new Array[Byte](16 + plaintext.length)
       val _ = Slice.of(hdr).copyInto(Slice.of(out))
       val _ = plaintext.copyInto(Slice.of(out).drop(16))
       Slice.of(out)
     }
-    private[kufuli] def decrypt(key: PrivateKey[RSA], ciphertext: Slice, scheme: RsaOaep) = Eff.defer {
+    private[kufuli] def decrypt(key: PrivateKey[RSA], ciphertext: Slice[Read], scheme: RsaOaep) = Eff.defer {
       key.material { k =>
         val hdr = mix(16)(k, Slice.of(Array(scheme.hash.length.toByte)))
         if ciphertext.length >= 16 && Slice.of(hdr).constantTimeEquals(ciphertext.take(16))
-        then Eff.succeed(ciphertext.drop(16))
+        then Eff.succeed(Slice.of(ciphertext.drop(16).toArray))
         else Eff.fail(AuthFailed)
       }
     }
 
   private[kufuli] def random: Random = new:
     private[kufuli] def bytes(n: Int) = Eff.suspend(Slice.of(fresh("random")(n)))
-    private[kufuli] def fill(dst: Slice) = Eff.suspend {
+    private[kufuli] def fill(dst: Slice[Write]) = Eff.suspend {
       val _ = Slice.of(fresh("fill")(dst.length)).copyInto(dst)
     }
 
@@ -178,13 +181,13 @@ private[kufuli] object stubs:
       body(0) = (body(0) & 0x7f).toByte // never collide with the stub off-curve marker
       KeyPair(PublicKey.unsafe(keyGenerated(body.clone)), PrivateKey.unsafeRepr(secretGenerated(body)))
     }
-    private[kufuli] def fromRaw(bytes: Slice) = Eff.delay {
+    private[kufuli] def fromRaw(bytes: Slice[Read]) = Eff.delay {
       if bytes(0) == -1 then Left(Refused) // the stub off-curve marker
       else Right(PublicKey.unsafe[Ed25519](keyRepr(bytes.toArray)))
     }
-    private[kufuli] def fromSpki(der: Slice) =
+    private[kufuli] def fromSpki(der: Slice[Read]) =
       Eff.from(DER.payload(der, DER.edSpkiPrefix, 32).left.map(_ => Refused)).flatMap(fromRaw)
-    private[kufuli] def fromPkcs8(der: Slice) =
+    private[kufuli] def fromPkcs8(der: Slice[Read]) =
       Eff.delay(DER.payload(der, DER.edPkcs8Prefix, 32).left.map(_ => Refused).map(s => PrivateKey.unsafe[Ed25519](s.toArray)))
     private[kufuli] def raw(key: PublicKey[Ed25519]) = Eff.succeed(IArray.from(keyBytes(key.repr)))
     private[kufuli] def spki(key: PublicKey[Ed25519]) = Eff.succeed(IArray.from(DER.edSpkiPrefix ++ keyBytes(key.repr)))
@@ -200,12 +203,12 @@ private[kufuli] object stubs:
       val b = fresh("x")(32)
       KeyPair(PublicKey.unsafe(keyGenerated(b.clone)), PrivateKey.unsafeRepr(secretGenerated(b)))
     }
-    private[kufuli] def fromRaw(bytes: Slice) = Eff.delay {
+    private[kufuli] def fromRaw(bytes: Slice[Read]) = Eff.delay {
       Right(PublicKey.unsafe[X25519](keyRepr(bytes.toArray))): Either[Refused, PublicKey[X25519]]
     }
-    private[kufuli] def fromSpki(der: Slice) =
+    private[kufuli] def fromSpki(der: Slice[Read]) =
       Eff.from(DER.payload(der, DER.xSpkiPrefix, 32).left.map(_ => Refused)).flatMap(fromRaw)
-    private[kufuli] def fromPkcs8(der: Slice) =
+    private[kufuli] def fromPkcs8(der: Slice[Read]) =
       Eff.delay(DER.payload(der, DER.xPkcs8Prefix, 32).left.map(_ => Refused).map(s => PrivateKey.unsafe[X25519](s.toArray)))
     private[kufuli] def raw(key: PublicKey[X25519]) = Eff.succeed(IArray.from(keyBytes(key.repr)))
     private[kufuli] def spki(key: PublicKey[X25519]) = Eff.succeed(IArray.from(DER.xSpkiPrefix ++ keyBytes(key.repr)))
@@ -227,13 +230,13 @@ private[kufuli] object stubs:
       body(1) = (body(1) & 0x7f).toByte // never collide with the stub off-curve marker
       KeyPair(PublicKey.unsafe(keyGenerated(body.clone)), PrivateKey.unsafeRepr(secretGenerated(body)))
     }
-    private[kufuli] def fromSec1(point: Slice) = Eff.delay {
+    private[kufuli] def fromSec1(point: Slice[Read]) = Eff.delay {
       if point(1) == -1 then Left(Refused) // the stub off-curve marker
       else Right(PublicKey.unsafe[C](keyRepr(point.toArray)))
     }
-    private[kufuli] def fromSpki(der: Slice) =
+    private[kufuli] def fromSpki(der: Slice[Read]) =
       Eff.from(DER.payload(der, spkiPrefix, pointLength).left.map(_ => Refused)).flatMap(fromSec1)
-    private[kufuli] def fromPkcs8(der: Slice) = Eff.delay {
+    private[kufuli] def fromPkcs8(der: Slice[Read]) = Eff.delay {
       val expected = DER.sequence(
         DER.integer(Array.emptyByteArray),
         DER.sequence(DER.objectId(DER.oidEcPublic), DER.objectId(curveOid)),
@@ -278,16 +281,16 @@ private[kufuli] object stubs:
       val body = pack(fresh("rsa")(size.bits / 8), e)
       KeyPair(PublicKey.unsafe(keyGenerated(body.clone)), PrivateKey.unsafeRepr(secretGenerated(body)))
     }
-    private[kufuli] def fromComponents(modulus: Slice, exponent: Slice) = Eff.delay {
+    private[kufuli] def fromComponents(modulus: Slice[Read], exponent: Slice[Read]) = Eff.delay {
       if modulus.isEmpty || exponent.isEmpty || exponent.length > 0xffff then Left(Refused)
       else Right(PublicKey.unsafe[RSA](keyRepr(pack(modulus.toArray, exponent.toArray)))): Either[Refused, PublicKey[RSA]]
     }
     // A DER INTEGER carries a leading zero only to clear a set sign bit, so an exponent such as
     // 65537 has none and its first content octet is magnitude.
-    private def magnitude(der: Slice, t: DER.Tlv): Array[Byte] =
+    private def magnitude(der: Slice[Read], t: DER.Tlv): Array[Byte] =
       val from = if t.contentLen > 1 && der(t.contentOff) == 0.toByte then t.contentOff + 1 else t.contentOff
       der.slice(from, t.next).toArray
-    private[kufuli] def fromSpki(der: Slice) = Eff
+    private[kufuli] def fromSpki(der: Slice[Read]) = Eff
       .delay {
         // real parse via the bounded reader: SEQ { SEQ { oid, NULL }, BIT STRING { SEQ { INT n, INT e } } }
         (for
@@ -300,7 +303,7 @@ private[kufuli] object stubs:
         yield (magnitude(der, n), magnitude(der, ex))).left.map(_ => Refused)
       }
       .flatMap((n, ex) => fromComponents(Slice.of(n), Slice.of(ex)))
-    private[kufuli] def fromPkcs8(der: Slice) = Eff.delay {
+    private[kufuli] def fromPkcs8(der: Slice[Read]) = Eff.delay {
       (for
         outer <- DER.read(der, 0, 0x30)
         v <- DER.read(der, outer.contentOff, 0x02)

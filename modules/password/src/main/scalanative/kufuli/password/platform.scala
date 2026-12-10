@@ -23,6 +23,7 @@ package kufuli.password
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.UEff
 import cats.effect.IO
@@ -45,7 +46,7 @@ end argon2ffi
 
 private[kufuli] trait Argon2Platform:
   given Argon2 = new Argon2:
-    private[kufuli] def hash(password: Slice, salt: Slice, params: Argon2Params, length: Int): UEff[Array[Byte]] =
+    private[kufuli] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): UEff[Array[Byte]] =
       guard(IO.blocking {
         val out = new Array[Byte](length)
         val rc = argon2ffi.argon2id_hash_raw(

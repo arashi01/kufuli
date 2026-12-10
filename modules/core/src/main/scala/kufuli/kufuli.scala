@@ -25,8 +25,10 @@ import scala.annotation.tailrec
 import scala.annotation.targetName
 import scala.util.control.NoStackTrace
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.TypedError
+import boilerplate.Write
 import boilerplate.codec
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
@@ -203,7 +205,7 @@ object EcSpec:
 
 sealed abstract class HashSpec[D <: HashAlgorithm](val length: Int):
   /** One-shot digest - `Sha256.digest(data)`. Universal (async-capable on every backend). */
-  final def digest(data: Slice)(using h: Hash[D]): UEff[Digest] = h.digest(data)
+  final def digest(data: Slice[Read])(using h: Hash[D]): UEff[Digest] = h.digest(data)
 
   /** A Resource-scoped incremental hasher - `Sha256.hasher`. Synchronous; its absence on the
     * async-only browser backend is the compile fact (no `Hashing` instance there).
@@ -312,26 +314,26 @@ object RSA:
 
   // Bit length of a big-endian unsigned magnitude, so padding in an encoding cannot inflate a
   // modulus past the floor.
-  private[kufuli] def modulusBits(modulus: Slice): Int =
+  private[kufuli] def modulusBits(modulus: Slice[Read]): Int =
     @tailrec def firstSet(i: Int): Int = if i < modulus.length && modulus(i) == 0.toByte then firstSet(i + 1) else i
     val i = firstSet(0)
     if i == modulus.length then 0 else (modulus.length - i - 1) * 8 + (32 - Integer.numberOfLeadingZeros(modulus(i) & 0xff))
 
-  private[kufuli] def floored(modulus: Slice): Either[InvalidKey, Unit] =
+  private[kufuli] def floored(modulus: Slice[Read]): Either[InvalidKey, Unit] =
     val bits = modulusBits(modulus)
     if bits >= minimumModulusBits && bits <= maximumModulusBits then Right(()) else Left(InvalidKey.Unsupported)
 
   // RFC 7518 section 6.3.1.1 fixes the modulus at the minimum octets needed to represent the value.
   // The backends do not read a leading zero alike: node's JWK importer takes the octets verbatim
   // where the JVM and aws-lc normalise them away.
-  private[kufuli] def flooredComponents(modulus: Slice): Either[InvalidKey, Unit] =
+  private[kufuli] def flooredComponents(modulus: Slice[Read]): Either[InvalidKey, Unit] =
     if modulus.length > 1 && modulus(0) == 0.toByte then Left(InvalidKey.Malformed) else floored(modulus)
 
   // The floor over the SubjectPublicKeyInfo every byte-backed backend stores for an imported key.
   // Each element is bounded by the one containing it: a modulus INTEGER claiming more length than its
   // RSAPublicKey SEQUENCE declares would otherwise count octets towards the floor that the encoding
   // does not carry.
-  private[kufuli] def flooredSpki(spki: Slice): Either[InvalidKey, Unit] =
+  private[kufuli] def flooredSpki(spki: Slice[Read]): Either[InvalidKey, Unit] =
     for
       bits <- DER.spkiPublicBits(spki)
       inner <- DER.read(bits, 0, 0x30)
@@ -341,7 +343,7 @@ object RSA:
 
   // The PrivateKeyInfo's privateKey OCTET STRING carries an RSAPrivateKey (RFC 8017 appendix A.1.2)
   // whose second field is the modulus.
-  private[kufuli] def flooredPkcs8(pkcs8: Slice): Either[InvalidKey, Unit] =
+  private[kufuli] def flooredPkcs8(pkcs8: Slice[Read]): Either[InvalidKey, Unit] =
     for
       outer <- DER.read(pkcs8, 0, 0x30)
       version <- DER.within(pkcs8, outer.contentOff, 0x02, outer.next)
@@ -440,7 +442,7 @@ object PublicKey:
   // is located by walking the encoding, and an X25519 SPKI this walk cannot reduce to exactly 32
   // subjectPublicKey octets is refused: any encoding a permissive backend accepts but kufuli cannot
   // position is one where the check reads different bytes from the import.
-  private def x25519Spki(der: Slice): Either[InvalidKey, Unit] =
+  private def x25519Spki(der: Slice[Read]): Either[InvalidKey, Unit] =
     DER.spkiPublicBits(der, 32).flatMap(point => if isX25519LowOrder(point.toArray) then Left(InvalidKey.WeakPoint) else Right(()))
 
   /** Raw Ed25519 public key (RFC 8032). */
@@ -549,11 +551,11 @@ object PrivateKey:
   extension [A <: Algorithm](k: PrivateKey[A])
     // The shared byte VIEW: it raises on a representation that has no bytes, so shared code can
     // never assume a key is byte-backed.
-    private[kufuli] def read[B](f: Slice => B): B = secretRead(k)(f)
+    private[kufuli] def read[B](f: Slice[Read] => B): B = secretRead(k)(f)
 
     // The BACKEND door: an operation reaches the key material through here whatever the
     // representation holds, exactly as a WebCrypto op reaches a CryptoKey's internal material.
-    private[kufuli] def material[B](f: Slice => B): B = secretMaterial(k)(f)
+    private[kufuli] def material[B](f: Slice[Read] => B): B = secretMaterial(k)(f)
     private[kufuli] def exportable: Boolean = secretExportable(k)
 
     /** Erase the key material in place; further use raises. Best-effort on managed runtimes. */
@@ -616,13 +618,13 @@ object SecretKey:
   def of[A <: SymmetricAlgorithm](spec: SymmetricSpec[A])(bytes: Array[Byte]): Either[InvalidKey, SecretKey[A]] =
     spec.validate(bytes.length).map(_ => secretCopy(bytes))
   extension [A <: SymmetricAlgorithm](k: SecretKey[A])
-    private[kufuli] def read[B](f: Slice => B): B = secretRead(k)(f)
+    private[kufuli] def read[B](f: Slice[Read] => B): B = secretRead(k)(f)
 
     // The read guard of `read` spans the CALL alone, so a continuation that only BUILDS an effect
     // hands the view on to a runtime the guard has already released; this holds it across the
     // effect, which is what keeps a concurrent `destroy` from erasing the bytes mid-operation.
-    private[kufuli] def readEff[E <: Throwable, B](f: Slice => Eff[E, B]): Eff[E, B] = secretReadEff(k)(f)
-    private[kufuli] def material[B](f: Slice => B): B = secretMaterial(k)(f)
+    private[kufuli] def readEff[E <: Throwable, B](f: Slice[Read] => Eff[E, B]): Eff[E, B] = secretReadEff(k)(f)
+    private[kufuli] def material[B](f: Slice[Read] => B): B = secretMaterial(k)(f)
     private[kufuli] def exportable: Boolean = secretExportable(k)
     @targetName("destroySecretKey")
     def destroy: UEff[Unit] = Eff.suspend(secretDestroy(k))
@@ -666,7 +668,7 @@ object Nonce:
     * record sequence number in its low-order bytes, written to `dst`'s start (`iv.length` bytes).
     * Owned here so the byte layout is KAT-verified once; the record tier consumes raw slices.
     */
-  def xorInto(iv: Slice, sequence: Long, dst: Slice): Unit =
+  def xorInto(iv: Slice[Read], sequence: Long, dst: Slice[Write]): Unit =
     require(iv.length >= 8 && dst.length >= iv.length, "xorInto bounds")
     val _ = iv.copyInto(dst)
     @tailrec def go(i: Int): Unit =
@@ -709,7 +711,7 @@ object Signature:
   opaque type Der = IArray[Byte]
   object Der:
     def apply(bytes: IArray[Byte]): Der = bytes
-    def apply(bytes: Slice): Der = IArray.unsafeFromArray(bytes.toArray)
+    def apply(bytes: Slice[Read]): Der = IArray.unsafeFromArray(bytes.toArray)
     extension (d: Der) def bytes: IArray[Byte] = d
 
   def of(alg: Ed25519)(bytes: Array[Byte]): Either[Malformed, Signature[Ed25519]] =
@@ -737,7 +739,7 @@ object Signature:
   def parse[C <: EcCurve](curve: EcSpec[C])(der: Der): Either[Malformed, Signature[C]] =
     ecdsaDerToRaw(Slice.of(IArray.genericWrapArray(der: IArray[Byte]).toArray), curve.fieldLength).map(unsafe[C]).left.map(_ => Malformed)
 
-  private[kufuli] def ecdsaDerToRaw(der: Slice, fieldLength: Int): Either[InvalidKey, Array[Byte]] =
+  private[kufuli] def ecdsaDerToRaw(der: Slice[Read], fieldLength: Int): Either[InvalidKey, Array[Byte]] =
     for
       seq <- DER.read(der, 0, 0x30)
       // Bytes after the SEQUENCE, or between `s` and the SEQUENCE's end, would give one signature
@@ -754,7 +756,7 @@ object Signature:
   // One DER INTEGER (r or s) to a fixed-width big-endian field. DER admits exactly one encoding of
   // a value: no empty content, no leading 0x00 except to clear a set sign bit, and a magnitude
   // within the field.
-  private def ecdsaField(der: Slice, tlv: DER.Tlv, fieldLength: Int): Either[InvalidKey, Array[Byte]] =
+  private def ecdsaField(der: Slice[Read], tlv: DER.Tlv, fieldLength: Int): Either[InvalidKey, Array[Byte]] =
     val raw = der.slice(tlv.contentOff, tlv.next).toArray
     val padded = raw.length > 1 && (raw(0) & 0xff) == 0x00
     if raw.isEmpty || (raw(0) & 0x80) != 0 || (padded && (raw(1) & 0x80) == 0) then Left(InvalidKey.Malformed)
@@ -786,11 +788,11 @@ object Signature:
 
   /** A resource-scoped handle for signing many messages under one prepared key. */
   trait Signer[A <: Algorithm]:
-    def sign(data: Slice): UEff[Signature[A]]
+    def sign(data: Slice[Read]): UEff[Signature[A]]
 
   /** A resource-scoped handle for verifying many messages under one prepared key. */
   trait Verifier[A <: Algorithm]:
-    def verify(data: Slice, sig: Signature[A]): Eff[SignatureRejected, Unit]
+    def verify(data: Slice[Read], sig: Signature[A]): Eff[SignatureRejected, Unit]
 
   extension [A <: Algorithm](sig: Signature[A])
     private[kufuli] def repr: Array[Byte] = sig
@@ -856,19 +858,19 @@ end SealedBox
 /** The backend CSPRNG. */
 @implicitNotFound("this kufuli backend provides no CSPRNG (report this artifact pairing as a bug)")
 trait Random:
-  private[kufuli] def bytes(n: Int): UEff[Slice]
-  private[kufuli] def fill(dst: Slice): UEff[Unit]
+  private[kufuli] def bytes(n: Int): UEff[Slice[Write]]
+  private[kufuli] def fill(dst: Slice[Write]): UEff[Unit]
 object Random extends RandomPlatform:
   /** Fresh CSPRNG bytes (PKCE verifiers, salts, ids). */
-  def bytes(n: Int)(using r: Random): UEff[Slice] = r.bytes(n)
+  def bytes(n: Int)(using r: Random): UEff[Slice[Write]] = r.bytes(n)
 
   /** Fills a caller-owned buffer with CSPRNG bytes. */
-  def fill(dst: Slice)(using r: Random): UEff[Unit] = r.fill(dst)
+  def fill(dst: Slice[Write])(using r: Random): UEff[Unit] = r.fill(dst)
 
 @implicitNotFound("${A} is not provided by this kufuli backend (XChaCha and GCM-SIV are Native-only; the browser lacks ChaCha)")
 trait AEAD[A <: AeadAlgorithm]:
-  private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice, plaintext: Slice): UEff[Slice]
-  private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice, ciphertext: Slice): Eff[AuthFailed, Slice]
+  private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], plaintext: Slice[Read]): UEff[Slice[Write]]
+  private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], ciphertext: Slice[Read]): Eff[AuthFailed, Slice[Write]]
 object AEAD extends AeadPlatform
 
 /** Whole-message AEAD over the key: the protocol-shaped tier (PASETO-class constructions own their
@@ -876,16 +878,16 @@ object AEAD extends AeadPlatform
   * [[Nonce.random]]; the zero-copy, budget-tracked record path is the [[Cipher]] handle.
   */
 extension [A <: AeadAlgorithm](key: SecretKey[A])
-  def seal(nonce: Nonce[A], aad: Slice, plaintext: Slice)(using a: AEAD[A]): UEff[Slice] =
+  def seal(nonce: Nonce[A], aad: Slice[Read], plaintext: Slice[Read])(using a: AEAD[A]): UEff[Slice[Write]] =
     a.seal(key, nonce, aad, plaintext)
-  def open(nonce: Nonce[A], aad: Slice, ciphertext: Slice)(using a: AEAD[A]): Eff[AuthFailed, Slice] =
+  def open(nonce: Nonce[A], aad: Slice[Read], ciphertext: Slice[Read])(using a: AEAD[A]): Eff[AuthFailed, Slice[Write]] =
     a.open(key, nonce, aad, ciphertext)
 
 @implicitNotFound("HMAC ${H} is not provided by this kufuli backend")
 trait MAC[H <: MacAlgorithm]:
   // There is deliberately no backend verify: verification is recompute plus the one audited
   // constant-time compare, in shared code, so no backend can get the no-oracle rule wrong.
-  private[kufuli] def sign(key: SecretKey[H], data: Slice): UEff[Signature[H]]
+  private[kufuli] def sign(key: SecretKey[H], data: Slice[Read]): UEff[Signature[H]]
 
   // The default costs nothing; a backend overrides it where key preparation is genuinely expensive
   // (JCA key objects, WebCrypto imports). The three `prepared` defaults are named apart because the
@@ -895,7 +897,7 @@ trait MAC[H <: MacAlgorithm]:
   private[kufuli] def prepared(key: SecretKey[H]): EffResource[Nothing, Signature.Signer[H]] =
     Resource.pure(
       new Signature.Signer[H]:
-        def sign(data: Slice): UEff[Signature[H]] = MAC.this.sign(key, data)
+        def sign(data: Slice[Read]): UEff[Signature[H]] = MAC.this.sign(key, data)
     )
 end MAC
 object MAC extends MacPlatform
@@ -905,16 +907,16 @@ object MAC extends MacPlatform
 private def ctCheck[A <: Algorithm](computed: Signature[A], sig: Signature[A]): Eff[SignatureRejected, Unit] =
   Eff.raiseUnless(Slice.of(computed).constantTimeEquals(Slice.of(sig)))(SignatureRejected)
 
-private def macVerify[H <: MacAlgorithm](m: MAC[H], key: SecretKey[H], data: Slice, sig: Signature[H]): Eff[SignatureRejected, Unit] =
+private def macVerify[H <: MacAlgorithm](m: MAC[H], key: SecretKey[H], data: Slice[Read], sig: Signature[H]): Eff[SignatureRejected, Unit] =
   m.sign(key, data).flatMap(ctCheck(_, sig))
 
 extension [H <: MacAlgorithm](key: SecretKey[H])
   @targetName("macSign")
-  def sign(data: Slice)(using m: MAC[H]): UEff[Signature[H]] = m.sign(key, data)
+  def sign(data: Slice[Read])(using m: MAC[H]): UEff[Signature[H]] = m.sign(key, data)
 
   /** Constant-time verification through the shared compare site. */
   @targetName("macVerifyOp")
-  def verify(data: Slice, sig: Signature[H])(using m: MAC[H]): Eff[SignatureRejected, Unit] =
+  def verify(data: Slice[Read], sig: Signature[H])(using m: MAC[H]): Eff[SignatureRejected, Unit] =
     macVerify(m, key, data, sig)
   @targetName("macSigner")
   def signer(using m: MAC[H]): EffResource[Nothing, Signature.Signer[H]] = m.prepared(key)
@@ -922,42 +924,42 @@ extension [H <: MacAlgorithm](key: SecretKey[H])
   def verifier(using m: MAC[H]): EffResource[Nothing, Signature.Verifier[H]] =
     m.prepared(key).map { s =>
       new Signature.Verifier[H]:
-        def verify(data: Slice, sig: Signature[H]): Eff[SignatureRejected, Unit] =
+        def verify(data: Slice[Read], sig: Signature[H]): Eff[SignatureRejected, Unit] =
           s.sign(data).flatMap(ctCheck(_, sig))
     }
 end extension
 
 @implicitNotFound("signing for ${A} is not provided by this kufuli backend")
 trait Signing[A <: SignatureAlgorithm]:
-  private[kufuli] def sign(key: PrivateKey[A], data: Slice, scheme: Scheme[A]): UEff[Signature[A]]
+  private[kufuli] def sign(key: PrivateKey[A], data: Slice[Read], scheme: Scheme[A]): UEff[Signature[A]]
   @targetName("preparedSigning")
   private[kufuli] def prepared(key: PrivateKey[A], scheme: Scheme[A]): EffResource[Nothing, Signature.Signer[A]] =
     Resource.pure(
       new Signature.Signer[A]:
-        def sign(data: Slice): UEff[Signature[A]] = Signing.this.sign(key, data, scheme)
+        def sign(data: Slice[Read]): UEff[Signature[A]] = Signing.this.sign(key, data, scheme)
     )
 object Signing extends SigningPlatform
 
 @implicitNotFound("signature verification for ${A} is not provided by this kufuli backend")
 trait Verifying[A <: SignatureAlgorithm]:
-  private[kufuli] def verify(key: PublicKey[A], data: Slice, sig: Signature[A], scheme: Scheme[A]): Eff[SignatureRejected, Unit]
+  private[kufuli] def verify(key: PublicKey[A], data: Slice[Read], sig: Signature[A], scheme: Scheme[A]): Eff[SignatureRejected, Unit]
   @targetName("preparedVerifying")
   private[kufuli] def prepared(key: PublicKey[A], scheme: Scheme[A]): EffResource[Nothing, Signature.Verifier[A]] =
     Resource.pure(
       new Signature.Verifier[A]:
-        def verify(data: Slice, sig: Signature[A]): Eff[SignatureRejected, Unit] =
+        def verify(data: Slice[Read], sig: Signature[A]): Eff[SignatureRejected, Unit] =
           Verifying.this.verify(key, data, sig, scheme)
     )
 object Verifying extends VerifyingPlatform
 
 extension (k: PrivateKey[Ed25519])
   @targetName("edSign")
-  def sign(data: Slice)(using s: Signing[Ed25519]): UEff[Signature[Ed25519]] = s.sign(k, data, Ed)
+  def sign(data: Slice[Read])(using s: Signing[Ed25519]): UEff[Signature[Ed25519]] = s.sign(k, data, Ed)
   @targetName("edSigner")
   def signer(using s: Signing[Ed25519]): EffResource[Nothing, Signature.Signer[Ed25519]] = s.prepared(k, Ed)
 extension (k: PublicKey[Ed25519])
   @targetName("edVerify")
-  def verify(data: Slice, sig: Signature[Ed25519])(using v: Verifying[Ed25519]): Eff[SignatureRejected, Unit] =
+  def verify(data: Slice[Read], sig: Signature[Ed25519])(using v: Verifying[Ed25519]): Eff[SignatureRejected, Unit] =
     v.verify(k, data, sig, Ed)
   @targetName("edVerifier")
   def verifier(using v: Verifying[Ed25519]): EffResource[Nothing, Signature.Verifier[Ed25519]] = v.prepared(k, Ed)
@@ -967,12 +969,12 @@ extension [C <: EcCurve](k: PrivateKey[C])
     * pairing).
     */
   @targetName("ecSign")
-  def sign(data: Slice)(using s: Signing[C], spec: EcSpec[C]): UEff[Signature[C]] =
+  def sign(data: Slice[Read])(using s: Signing[C], spec: EcSpec[C]): UEff[Signature[C]] =
     s.sign(k, data, ECDSA(spec.hash))
 
   /** Sign under an explicit hash (cross-paired legacy interop). */
   @targetName("ecSignHash")
-  def sign(data: Slice, hash: Sha2)(using s: Signing[C]): UEff[Signature[C]] =
+  def sign(data: Slice[Read], hash: Sha2)(using s: Signing[C]): UEff[Signature[C]] =
     s.sign(k, data, ECDSA(hash))
   @targetName("ecSigner")
   def signer(using s: Signing[C], spec: EcSpec[C]): EffResource[Nothing, Signature.Signer[C]] = s.prepared(k, ECDSA(spec.hash))
@@ -981,14 +983,14 @@ extension [C <: EcCurve](k: PrivateKey[C])
 end extension
 extension [C <: EcCurve](k: PublicKey[C])
   @targetName("ecVerify")
-  def verify(data: Slice, sig: Signature[C])(using v: Verifying[C], spec: EcSpec[C]): Eff[SignatureRejected, Unit] =
+  def verify(data: Slice[Read], sig: Signature[C])(using v: Verifying[C], spec: EcSpec[C]): Eff[SignatureRejected, Unit] =
     v.verify(k, data, sig, ECDSA(spec.hash))
 
   /** Verify under an explicit hash - the X.509 case where the certificate names a hash the curve
     * pairing would not choose.
     */
   @targetName("ecVerifyHash")
-  def verify(data: Slice, sig: Signature[C], hash: Sha2)(using v: Verifying[C]): Eff[SignatureRejected, Unit] =
+  def verify(data: Slice[Read], sig: Signature[C], hash: Sha2)(using v: Verifying[C]): Eff[SignatureRejected, Unit] =
     v.verify(k, data, sig, ECDSA(hash))
   @targetName("ecVerifier")
   def verifier(using v: Verifying[C], spec: EcSpec[C]): EffResource[Nothing, Signature.Verifier[C]] = v.prepared(k, ECDSA(spec.hash))
@@ -1001,13 +1003,13 @@ extension (k: PrivateKey[RSA])
     * explicit, always.
     */
   @targetName("rsaSign")
-  def sign(data: Slice, scheme: Scheme[RSA])(using s: Signing[RSA]): UEff[Signature[RSA]] =
+  def sign(data: Slice[Read], scheme: Scheme[RSA])(using s: Signing[RSA]): UEff[Signature[RSA]] =
     s.sign(k, data, scheme)
   @targetName("rsaSigner")
   def signer(scheme: Scheme[RSA])(using s: Signing[RSA]): EffResource[Nothing, Signature.Signer[RSA]] = s.prepared(k, scheme)
 extension (k: PublicKey[RSA])
   @targetName("rsaVerify")
-  def verify(data: Slice, sig: Signature[RSA], scheme: Scheme[RSA])(using v: Verifying[RSA]): Eff[SignatureRejected, Unit] =
+  def verify(data: Slice[Read], sig: Signature[RSA], scheme: Scheme[RSA])(using v: Verifying[RSA]): Eff[SignatureRejected, Unit] =
     v.verify(k, data, sig, scheme)
   @targetName("rsaVerifier")
   def verifier(scheme: Scheme[RSA])(using v: Verifying[RSA]): EffResource[Nothing, Signature.Verifier[RSA]] = v.prepared(k, scheme)
@@ -1035,8 +1037,8 @@ extension [K <: KemAlgorithm](priv: PrivateKey[K])
 
 @implicitNotFound("key wrapping for ${W} is not provided by this kufuli backend (the browser lacks AES-KWP)")
 trait Wrap[W <: WrapAlgorithm]:
-  private[kufuli] def wrap(kek: SecretKey[W], target: Slice): UEff[Slice]
-  private[kufuli] def unwrap(kek: SecretKey[W], wrapped: Slice): Eff[UnwrapFailed, Slice]
+  private[kufuli] def wrap(kek: SecretKey[W], target: Slice[Read]): UEff[Slice[Write]]
+  private[kufuli] def unwrap(kek: SecretKey[W], wrapped: Slice[Read]): Eff[UnwrapFailed, Slice[Write]]
 object Wrap extends WrapPlatform
 
 extension [W <: WrapAlgorithm](kek: SecretKey[W])
@@ -1045,7 +1047,7 @@ extension [W <: WrapAlgorithm](kek: SecretKey[W])
     * accepts any length. RFC 3394 blobs carry no algorithm binding - binding wrapped material to
     * its algorithm is the caller's storage schema. Escrow goes through here, never raw bytes.
     */
-  def wrap[A <: SymmetricAlgorithm](target: SecretKey[A])(using w: Wrap[W], spec: WrapSpec[W]): Eff[NotWrappable, Slice] =
+  def wrap[A <: SymmetricAlgorithm](target: SecretKey[A])(using w: Wrap[W], spec: WrapSpec[W]): Eff[NotWrappable, Slice[Write]] =
     SecretKey.readEff(target) { t =>
       if !spec.padded && t.length % 8 != 0 then Eff.fail(NotWrappable)
       else w.wrap(kek, t)
@@ -1054,7 +1056,7 @@ extension [W <: WrapAlgorithm](kek: SecretKey[W])
   /** Unwrap to a key of the named algorithm; the unwrapped length is validated against the spec
     * (the typed channel is sound: both arms are proper classes).
     */
-  def unwrap[A <: SymmetricAlgorithm](wrapped: Slice, as: SymmetricSpec[A])(using
+  def unwrap[A <: SymmetricAlgorithm](wrapped: Slice[Read], as: SymmetricSpec[A])(using
     w: Wrap[W]
   ): Eff[UnwrapFailed | InvalidKey, SecretKey[A]] =
     w.unwrap(kek, wrapped).flatMap { pt =>
@@ -1074,39 +1076,39 @@ end extension
 
 @implicitNotFound("HKDF/PBKDF2 is not provided by this kufuli backend")
 trait KDF:
-  private[kufuli] def extract(hash: Sha2, salt: Slice, ikm: Slice): UEff[PRK]
-  private[kufuli] def expand(hash: Sha2, prk: PRK, info: Slice, length: Int): UEff[Slice]
-  private[kufuli] def pbkdf2(hash: Sha2, password: Slice, salt: Slice, iterations: Int, length: Int): UEff[Slice]
+  private[kufuli] def extract(hash: Sha2, salt: Slice[Read], ikm: Slice[Read]): UEff[PRK]
+  private[kufuli] def expand(hash: Sha2, prk: PRK, info: Slice[Read], length: Int): UEff[Slice[Write]]
+  private[kufuli] def pbkdf2(hash: Sha2, password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int): UEff[Slice[Write]]
 object KDF extends KdfPlatform
 
 /** HKDF (RFC 5869) with Extract and Expand exposed SEPARATELY, as the TLS/QUIC key schedule needs.
   * Label layouts are owned here (shared, KAT-verified once); backends provide only the primitives.
   */
 object HKDF:
-  def extract(hash: Sha2, salt: Slice, ikm: Slice)(using k: KDF): UEff[PRK] = k.extract(hash, salt, ikm)
+  def extract(hash: Sha2, salt: Slice[Read], ikm: Slice[Read])(using k: KDF): UEff[PRK] = k.extract(hash, salt, ikm)
 
   /** Extract from a [[SharedSecret]] without exposing it - the agree-then-derive path. */
   @targetName("extractSecret")
-  def extract(hash: Sha2, salt: Slice, ikm: SharedSecret)(using KDF): UEff[PRK] = extractFrom(hash, salt, ikm)
+  def extract(hash: Sha2, salt: Slice[Read], ikm: SharedSecret)(using KDF): UEff[PRK] = extractFrom(hash, salt, ikm)
 
   // The SharedSecret-extract body, non-overloaded: internal callers route through it so no
   // same-file reference names the overloaded `extract` whose sibling carries @targetName, which
   // Scaladoc cannot resolve at TASTy read.
-  private[kufuli] def extractFrom(hash: Sha2, salt: Slice, ikm: SharedSecret)(using k: KDF): UEff[PRK] =
+  private[kufuli] def extractFrom(hash: Sha2, salt: Slice[Read], ikm: SharedSecret)(using k: KDF): UEff[PRK] =
     ikm.useEff(s => k.extract(hash, salt, s))
 
   /** Expand to `length` raw octets. The result is derived key material in an owned buffer the
     * CALLER erases when it is done with it; [[expandKey]] and [[expandLabelKey]] hand it to the
     * guarded carrier instead and need no such care.
     */
-  def expand(hash: Sha2, prk: PRK, info: Slice, length: Int)(using k: KDF): UEff[Slice] =
+  def expand(hash: Sha2, prk: PRK, info: Slice[Read], length: Int)(using k: KDF): UEff[Slice[Write]] =
     require(length > 0 && length <= 255 * hash.length, "HKDF output length out of range")
     k.expand(hash, prk, info, length)
 
   /** Target-typed expansion: the algorithm fixes the length - no `len` to get wrong - and the raw
     * intermediate is wiped.
     */
-  def expandKey[A <: SymmetricAlgorithm](hash: Sha2, prk: PRK, info: Slice, as: SymmetricSpec[A])(using
+  def expandKey[A <: SymmetricAlgorithm](hash: Sha2, prk: PRK, info: Slice[Read], as: SymmetricSpec[A])(using
     k: KDF
   ): UEff[SecretKey[A]] =
     k.expand(hash, prk, info, as.keyLength).map { out =>
@@ -1118,17 +1120,17 @@ object HKDF:
   /** HKDF-Expand-Label (RFC 8446 section 7.1, also QUIC RFC 9001), owned here so the byte layout is
     * KAT-verified once, never hand-rolled per protocol. QUIC version constants stay downstream.
     */
-  def expandLabel(hash: Sha2, prk: PRK, label: String, context: Slice, length: Int)(using KDF): UEff[Slice] =
+  def expandLabel(hash: Sha2, prk: PRK, label: String, context: Slice[Read], length: Int)(using KDF): UEff[Slice[Write]] =
     require(label.length <= 249 && context.length <= 255, "expand-label bounds")
     expand(hash, prk, hkdfLabel(label, context, length), length)
-  def expandLabelKey[A <: SymmetricAlgorithm](hash: Sha2, prk: PRK, label: String, context: Slice, as: SymmetricSpec[A])(using
+  def expandLabelKey[A <: SymmetricAlgorithm](hash: Sha2, prk: PRK, label: String, context: Slice[Read], as: SymmetricSpec[A])(using
     KDF
   ): UEff[SecretKey[A]] =
     require(label.length <= 249 && context.length <= 255, "expand-label bounds")
     expandKey(hash, prk, hkdfLabel(label, context, as.keyLength), as)
 
   // RFC 8446 s7.1 HkdfLabel: uint16 length; opaque label<7..255> = "tls13 " ++ label; context<0..255>.
-  private[kufuli] def hkdfLabel(label: String, context: Slice, length: Int): Slice =
+  private[kufuli] def hkdfLabel(label: String, context: Slice[Read], length: Int): Slice[Read] =
     val full = ("tls13 " + label).getBytes("US-ASCII")
     val out = new Array[Byte](2 + 1 + full.length + 1 + context.length)
     val s = Slice.of(out)
@@ -1145,10 +1147,10 @@ end HKDF
   * validates wire-received counts before kufuli sees them.
   */
 object PBKDF2:
-  def derive(hash: Sha2, password: Slice, salt: Slice, iterations: Int, length: Int)(using k: KDF): UEff[Slice] =
+  def derive(hash: Sha2, password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int)(using k: KDF): UEff[Slice[Write]] =
     require(iterations >= 1 && length > 0 && length <= 255 * hash.length, "PBKDF2 parameters")
     k.pbkdf2(hash, password, salt, iterations, length)
-  def deriveKey[A <: SymmetricAlgorithm](hash: Sha2, password: Slice, salt: Slice, iterations: Int, as: SymmetricSpec[A])(using
+  def deriveKey[A <: SymmetricAlgorithm](hash: Sha2, password: Slice[Read], salt: Slice[Read], iterations: Int, as: SymmetricSpec[A])(using
     k: KDF
   ): UEff[SecretKey[A]] =
     require(iterations >= 1, "PBKDF2 iterations")
@@ -1161,7 +1163,7 @@ end PBKDF2
 
 @implicitNotFound("${D} is not provided by this kufuli backend")
 trait Hash[D <: HashAlgorithm]:
-  private[kufuli] def digest(data: Slice): UEff[Digest]
+  private[kufuli] def digest(data: Slice[Read]): UEff[Digest]
 object Hash extends HashPlatform
 
 @implicitNotFound(
@@ -1175,31 +1177,31 @@ object Hashing extends HashingPlatform
   * the TLS transcript shape.
   */
 trait Hasher:
-  def update(data: Slice): Unit
+  def update(data: Slice[Read]): Unit
   def digest: Digest
 
 @implicitNotFound("RSA-OAEP is not provided by this kufuli backend")
 trait OAEP:
-  private[kufuli] def encrypt(key: PublicKey[RSA], plaintext: Slice, scheme: RsaOaep): UEff[Slice]
-  private[kufuli] def decrypt(key: PrivateKey[RSA], ciphertext: Slice, scheme: RsaOaep): Eff[AuthFailed, Slice]
+  private[kufuli] def encrypt(key: PublicKey[RSA], plaintext: Slice[Read], scheme: RsaOaep): UEff[Slice[Write]]
+  private[kufuli] def decrypt(key: PrivateKey[RSA], ciphertext: Slice[Read], scheme: RsaOaep): Eff[AuthFailed, Slice[Write]]
 object OAEP extends OaepPlatform
 
 extension (k: PublicKey[RSA])
   /** RSA-OAEP encrypt. Total: an oversized plaintext is static arithmetic - a defect, not data. */
   @targetName("rsaEncrypt")
-  def encrypt(plaintext: Slice, scheme: RsaOaep)(using o: OAEP): UEff[Slice] = o.encrypt(k, plaintext, scheme)
+  def encrypt(plaintext: Slice[Read], scheme: RsaOaep)(using o: OAEP): UEff[Slice[Write]] = o.encrypt(k, plaintext, scheme)
 extension (k: PrivateKey[RSA])
   /** RSA-OAEP decrypt. The error is deliberately opaque and failure timing uniform (the Manger
     * countermeasure) - a backend contract. There is no PKCS#1 decryption anywhere.
     */
   @targetName("rsaDecrypt")
-  def decrypt(ciphertext: Slice, scheme: RsaOaep)(using o: OAEP): Eff[AuthFailed, Slice] =
+  def decrypt(ciphertext: Slice[Read], scheme: RsaOaep)(using o: OAEP): Eff[AuthFailed, Slice[Write]] =
     o.decrypt(k, ciphertext, scheme)
 
 // Shared box assembly: header || aad is the associated data, so a box's version and routing are
 // AUTHENTICATED, not advisory (executed: re-heading a valid box refuses to open).
 
-private def sealBox[A <: AeadAlgorithm](key: SecretKey[A], id: Option[KeyId], aad: Slice, plaintext: Slice)(using
+private def sealBox[A <: AeadAlgorithm](key: SecretKey[A], id: Option[KeyId], aad: Slice[Read], plaintext: Slice[Read])(using
   a: AEAD[A],
   r: Random,
   spec: AeadSpec[A]
@@ -1225,10 +1227,10 @@ private def sealBox[A <: AeadAlgorithm](key: SecretKey[A], id: Option[KeyId], aa
     }
   }
 
-private def openBox[A <: AeadAlgorithm](key: SecretKey[A], box: SealedBox[A], aad: Slice)(using
+private def openBox[A <: AeadAlgorithm](key: SecretKey[A], box: SealedBox[A], aad: Slice[Read])(using
   a: AEAD[A],
   spec: AeadSpec[A]
-): Eff[AuthFailed, Slice] =
+): Eff[AuthFailed, Slice[Write]] =
   val b: Array[Byte] = box // transparent in the defining file
   val headerLen = if b(0) == 2.toByte then 5 else 1
   val bound = new Array[Byte](headerLen + aad.length)
@@ -1241,11 +1243,11 @@ extension [A <: AeadAlgorithm](key: SecretKey[A])
   /** Seal into a versioned self-describing box; the nonce is generated internally - never in the
     * caller's hands. The misuse-resistant at-rest tier.
     */
-  def seal(plaintext: Slice)(using AEAD[A], Random, AeadSpec[A]): UEff[SealedBox[A]] = key.seal(plaintext, Slice.empty)
-  def seal(plaintext: Slice, aad: Slice)(using AEAD[A], Random, AeadSpec[A]): UEff[SealedBox[A]] =
+  def seal(plaintext: Slice[Read])(using AEAD[A], Random, AeadSpec[A]): UEff[SealedBox[A]] = key.seal(plaintext, Slice.empty)
+  def seal(plaintext: Slice[Read], aad: Slice[Read])(using AEAD[A], Random, AeadSpec[A]): UEff[SealedBox[A]] =
     sealBox(key, None, aad, plaintext)
-  def open(box: SealedBox[A])(using AEAD[A], AeadSpec[A]): Eff[AuthFailed, Slice] = key.open(box, Slice.empty)
-  def open(box: SealedBox[A], aad: Slice)(using AEAD[A], AeadSpec[A]): Eff[AuthFailed, Slice] =
+  def open(box: SealedBox[A])(using AEAD[A], AeadSpec[A]): Eff[AuthFailed, Slice[Write]] = key.open(box, Slice.empty)
+  def open(box: SealedBox[A], aad: Slice[Read])(using AEAD[A], AeadSpec[A]): Eff[AuthFailed, Slice[Write]] =
     openBox(key, box, aad)
 
 /** Per-key AEAD usage limits, INCLUDING the decrypt-failure budget (RFC 9001 forgery limit
@@ -1285,13 +1287,13 @@ final case class AeadBudget(encryptions: Long, bytes: Long, decryptFailures: Lon
   */
 trait Cipher[A <: AeadAlgorithm]:
   /** Seals `src`, writing `ct || tag` at `dst`'s start; returns the bytes written. */
-  def encrypt(dst: Slice, src: Slice, aad: Slice, nonce: Slice): Either[BudgetExhausted, Int]
+  def encrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Either[BudgetExhausted, Int]
 
   /** Opens `src` (`ct || tag`), writing the plaintext at `dst`'s start; returns the bytes written.
     * A failure leaves no plaintext in `dst`: the engines decrypt before they authenticate, and a
     * `Left` carries no length with which a caller could tell that the buffer had been touched.
     */
-  def decrypt(dst: Slice, src: Slice, aad: Slice, nonce: Slice): Either[AuthFailed | BudgetExhausted, Int]
+  def decrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Either[AuthFailed | BudgetExhausted, Int]
 
   /** Remaining budget, for a proactive key update ahead of the limit. */
   def budget: AeadBudget
@@ -1303,8 +1305,8 @@ object Cipher:
     * [[Cipher]] wrapper, which pre-validates every buffer.
     */
   trait Engine[A <: AeadAlgorithm]:
-    private[kufuli] def encrypt(dst: Slice, src: Slice, aad: Slice, nonce: Slice): Int
-    private[kufuli] def decrypt(dst: Slice, src: Slice, aad: Slice, nonce: Slice): Either[AuthFailed, Int]
+    private[kufuli] def encrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Int
+    private[kufuli] def decrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Either[AuthFailed, Int]
 
 @implicitNotFound("a synchronous record engine for ${A} is not provided by this kufuli backend (WebCrypto is async-only: the record Cipher is unavailable in the browser artifact)")
 trait Ciphering[A <: AeadAlgorithm]:
@@ -1319,7 +1321,7 @@ final private class Budgeted[A <: AeadAlgorithm](engine: Cipher.Engine[A], spec:
   private var encrypts = limits.encryptions // scalafix:ok DisableSyntax.var
   private var octets = limits.bytes // scalafix:ok DisableSyntax.var
   private var failures = limits.decryptFailures // scalafix:ok DisableSyntax.var
-  def encrypt(dst: Slice, src: Slice, aad: Slice, nonce: Slice): Either[BudgetExhausted, Int] =
+  def encrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Either[BudgetExhausted, Int] =
     require(nonce.length == spec.nonceLength, "nonce length")
     require(dst.length >= src.length + spec.tagLength, "dst capacity")
     if encrypts <= 0 || octets < src.length then Left(BudgetExhausted)
@@ -1327,7 +1329,7 @@ final private class Budgeted[A <: AeadAlgorithm](engine: Cipher.Engine[A], spec:
       encrypts -= 1
       octets -= src.length.toLong
       Right(engine.encrypt(dst, src, aad, nonce))
-  def decrypt(dst: Slice, src: Slice, aad: Slice, nonce: Slice): Either[AuthFailed | BudgetExhausted, Int] =
+  def decrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Either[AuthFailed | BudgetExhausted, Int] =
     require(nonce.length == spec.nonceLength, "nonce length")
     if failures <= 0 then Left(BudgetExhausted)
     else if src.length < spec.tagLength then
@@ -1390,9 +1392,9 @@ end Keyring
 // ops would shadow the same-named key extensions).
 extension [A <: AeadAlgorithm](ring: Keyring[A])
   @targetName("ringSeal")
-  def seal(plaintext: Slice)(using AEAD[A], Random, AeadSpec[A]): UEff[SealedBox[A]] = ring.seal(plaintext, Slice.empty)
+  def seal(plaintext: Slice[Read])(using AEAD[A], Random, AeadSpec[A]): UEff[SealedBox[A]] = ring.seal(plaintext, Slice.empty)
   @targetName("ringSealAad")
-  def seal(plaintext: Slice, aad: Slice)(using AEAD[A], Random, AeadSpec[A]): UEff[SealedBox[A]] =
+  def seal(plaintext: Slice[Read], aad: Slice[Read])(using AEAD[A], Random, AeadSpec[A]): UEff[SealedBox[A]] =
     sealBox(ring.primary, Some(ring.primaryId), aad, plaintext)
 
   /** Opens a ring (version 2) box by its AUTHENTICATED key id; a pre-ring (version 1) box opens by
@@ -1400,9 +1402,9 @@ extension [A <: AeadAlgorithm](ring: Keyring[A])
     * unknown id is indistinguishable from a forgery, by design.
     */
   @targetName("ringOpen")
-  def open(box: SealedBox[A])(using AEAD[A], AeadSpec[A]): Eff[AuthFailed, Slice] = ring.open(box, Slice.empty)
+  def open(box: SealedBox[A])(using AEAD[A], AeadSpec[A]): Eff[AuthFailed, Slice[Write]] = ring.open(box, Slice.empty)
   @targetName("ringOpenAad")
-  def open(box: SealedBox[A], aad: Slice)(using AEAD[A], AeadSpec[A]): Eff[AuthFailed, Slice] =
+  def open(box: SealedBox[A], aad: Slice[Read])(using AEAD[A], AeadSpec[A]): Eff[AuthFailed, Slice[Write]] =
     val b: Array[Byte] = box
     if b(0) == 2.toByte then
       ring.find(KeyId(Slice.of(b).readBE[Int](1))) match
@@ -1414,14 +1416,14 @@ end extension
 extension [H <: MacAlgorithm](ring: Keyring[H])
   /** Tag under the primary key - the session/CSRF issuance path. */
   @targetName("ringSign")
-  def sign(data: Slice)(using m: MAC[H]): UEff[Signature[H]] = m.sign(ring.primary, data)
+  def sign(data: Slice[Read])(using m: MAC[H]): UEff[Signature[H]] = m.sign(ring.primary, data)
 
   /** Verify against any key the ring holds, primary first: tags issued under a retired-but-held key
     * still verify - session rotation without a flag day. Every attempt goes through the one audited
     * constant-time compare.
     */
   @targetName("ringVerify")
-  def verify(data: Slice, sig: Signature[H])(using m: MAC[H]): Eff[SignatureRejected, Unit] =
+  def verify(data: Slice[Read], sig: Signature[H])(using m: MAC[H]): Eff[SignatureRejected, Unit] =
     ring.all.map((_, k) => macVerify(m, k, data, sig)).reduce((acc, next) => acc.catchAll(_ => next))
 end extension
 
@@ -1434,9 +1436,9 @@ end extension
 @implicitNotFound("Ed25519 key lifecycle is not provided by this kufuli backend")
 trait EdKeys:
   private[kufuli] def generate: UEff[KeyPair[PublicKey[Ed25519], PrivateKey[Ed25519]]]
-  private[kufuli] def fromRaw(bytes: Slice): Eff[Refused, PublicKey[Ed25519]]
-  private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[Ed25519]]
-  private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[Ed25519]]
+  private[kufuli] def fromRaw(bytes: Slice[Read]): Eff[Refused, PublicKey[Ed25519]]
+  private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[Ed25519]]
+  private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[Ed25519]]
   private[kufuli] def raw(key: PublicKey[Ed25519]): Eff[KeyNotExportable, IArray[Byte]]
   private[kufuli] def spki(key: PublicKey[Ed25519]): Eff[KeyNotExportable, IArray[Byte]]
   private[kufuli] def pkcs8(key: PrivateKey[Ed25519]): Eff[KeyNotExportable, IArray[Byte]]
@@ -1445,9 +1447,9 @@ object EdKeys extends EdKeysPlatform
 @implicitNotFound("X25519 key lifecycle is not provided by this kufuli backend")
 trait XKeys:
   private[kufuli] def generate: UEff[KeyPair[PublicKey[X25519], PrivateKey[X25519]]]
-  private[kufuli] def fromRaw(bytes: Slice): Eff[Refused, PublicKey[X25519]]
-  private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[X25519]]
-  private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[X25519]]
+  private[kufuli] def fromRaw(bytes: Slice[Read]): Eff[Refused, PublicKey[X25519]]
+  private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[X25519]]
+  private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[X25519]]
   private[kufuli] def raw(key: PublicKey[X25519]): Eff[KeyNotExportable, IArray[Byte]]
   private[kufuli] def spki(key: PublicKey[X25519]): Eff[KeyNotExportable, IArray[Byte]]
   private[kufuli] def pkcs8(key: PrivateKey[X25519]): Eff[KeyNotExportable, IArray[Byte]]
@@ -1456,9 +1458,9 @@ object XKeys extends XKeysPlatform
 @implicitNotFound("key lifecycle for curve ${C} is not provided by this kufuli backend")
 trait EcKeys[C <: EcCurve]:
   private[kufuli] def generate: UEff[KeyPair[PublicKey[C], PrivateKey[C]]]
-  private[kufuli] def fromSec1(point: Slice): Eff[Refused, PublicKey[C]]
-  private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[C]]
-  private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[C]]
+  private[kufuli] def fromSec1(point: Slice[Read]): Eff[Refused, PublicKey[C]]
+  private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[C]]
+  private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[C]]
   private[kufuli] def sec1(key: PublicKey[C]): Eff[KeyNotExportable, IArray[Byte]]
   private[kufuli] def spki(key: PublicKey[C]): Eff[KeyNotExportable, IArray[Byte]]
   private[kufuli] def pkcs8(key: PrivateKey[C]): Eff[KeyNotExportable, IArray[Byte]]
@@ -1467,9 +1469,9 @@ object EcKeys extends EcKeysPlatform
 @implicitNotFound("RSA key lifecycle is not provided by this kufuli backend")
 trait RsaKeys:
   private[kufuli] def generate(size: RSA.Size): UEff[KeyPair[PublicKey[RSA], PrivateKey[RSA]]]
-  private[kufuli] def fromComponents(modulus: Slice, exponent: Slice): Eff[Refused, PublicKey[RSA]]
-  private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[RSA]]
-  private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[RSA]]
+  private[kufuli] def fromComponents(modulus: Slice[Read], exponent: Slice[Read]): Eff[Refused, PublicKey[RSA]]
+  private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[RSA]]
+  private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[RSA]]
   private[kufuli] def components(key: PublicKey[RSA]): Eff[KeyNotExportable, RSA.Components]
   private[kufuli] def spki(key: PublicKey[RSA]): Eff[KeyNotExportable, IArray[Byte]]
   private[kufuli] def pkcs8(key: PrivateKey[RSA]): Eff[KeyNotExportable, IArray[Byte]]
@@ -1481,12 +1483,12 @@ object RsaKeys extends RsaKeysPlatform
 )
 trait KemKeys[K <: KemAlgorithm]:
   private[kufuli] def generate: UEff[KeyPair[PublicKey[K], PrivateKey[K]]]
-  private[kufuli] def fromRaw(bytes: Slice): Eff[Refused, PublicKey[K]]
+  private[kufuli] def fromRaw(bytes: Slice[Read]): Eff[Refused, PublicKey[K]]
   private[kufuli] def raw(key: PublicKey[K]): Eff[KeyNotExportable, IArray[Byte]]
 
   // ML-KEM.KeyGen_internal: FIPS 203 derives a keypair from the 64-byte (d || z) seed and
   // recommends that seed as the stored private-key form.
-  private[kufuli] def fromSeed(seed: Slice): Eff[InvalidKey, KeyPair[PublicKey[K], PrivateKey[K]]]
+  private[kufuli] def fromSeed(seed: Slice[Read]): Eff[InvalidKey, KeyPair[PublicKey[K], PrivateKey[K]]]
 end KemKeys
 object KemKeys extends KemKeysPlatform
 

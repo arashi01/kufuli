@@ -20,7 +20,9 @@
  */
 package kufuli.unsafe
 
+import boilerplate.Read
 import boilerplate.Slice
+import boilerplate.Write
 
 import kufuli.nodecrypto.ba
 import kufuli.nodecrypto.crypto
@@ -34,7 +36,7 @@ private[unsafe] def aesBlockEngine(key: Array[Byte]): AesBlockEngine =
     private val kb = u8(key)
     private val zeroIv = u8(new Array[Byte](16))
     private val name = s"aes-${key.length * 8}-cbc" // node's ECB needs a null IV, which lint forbids
-    def encrypt(src: Slice, dst: Slice): Unit =
+    def encrypt(src: Slice[Read], dst: Slice[Write]): Unit =
       val cipher = crypto.createCipheriv(name, kb, zeroIv)
       val _ = cipher.setAutoPadding(false)
       val out = ba(cipher.update(u8(src.take(16).toArray))) ++ ba(cipher.`final`())
@@ -44,7 +46,7 @@ private[unsafe] def aesBlockEngine(key: Array[Byte]): AesBlockEngine =
 private[unsafe] def chacha20Engine(key: Array[Byte]): ChaCha20Engine =
   new ChaCha20Engine:
     private val kb = u8(key)
-    def keystream(dst: Slice, nonce: Slice, counter: Int): Unit =
+    def keystream(dst: Slice[Write], nonce: Slice[Read], counter: Int): Unit =
       // node's `chacha20` IV is a 32-bit little-endian counter followed by the 96-bit nonce (RFC 8439).
       val iv = new Array[Byte](16)
       iv(0) = counter.toByte

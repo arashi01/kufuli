@@ -27,6 +27,7 @@ package kufuli
 import scala.annotation.targetName
 import scala.language.experimental.captureChecking
 
+import boilerplate.Read
 import boilerplate.Secret
 import boilerplate.Slice
 import boilerplate.effect.Eff
@@ -45,19 +46,19 @@ object SharedSecret:
     Slice.of(bytes).wipe()
     s
   extension (z: SharedSecret)
-    private[kufuli] def read[A](f: Slice^ => A): A = Secret.use(z)(f)
+    private[kufuli] def read[A](f: Slice[Read]^ => A): A = Secret.use(z)(f)
 
     /** Borrows the live bytes for `f` under the read guard, so a concurrent `destroy` raises on its
       * own side rather than erasing mid-read.
       */
-    def use[A](f: Slice^ => A): UEff[A] = Eff.suspend(Secret.use(z)(f))
+    def use[A](f: Slice[Read]^ => A): UEff[A] = Eff.suspend(Secret.use(z)(f))
 
     /** As [[use]], holding the guard across the returned effect rather than only across the call. */
-    def useEff[E <: Throwable, A](f: Slice^ => Eff[E, A]): Eff[E, A] = secretUseEff(z)(f)
+    def useEff[E <: Throwable, A](f: Slice[Read]^ => Eff[E, A]): Eff[E, A] = secretUseEff(z)(f)
     def destroy: UEff[Unit] = Eff.suspend(Secret.destroy(z)())
 
     /** One-shot extract-then-expand to a key of algorithm `A` - the common non-TLS derivation. */
-    def deriveKey[A <: SymmetricAlgorithm](hash: Sha2, salt: Slice, info: Slice, as: SymmetricSpec[A])(using
+    def deriveKey[A <: SymmetricAlgorithm](hash: Sha2, salt: Slice[Read], info: Slice[Read], as: SymmetricSpec[A])(using
       KDF
     ): UEff[SecretKey[A]] =
       // The PRK is full key material and the expand can fail or be cancelled, so its destruction is
@@ -76,11 +77,11 @@ object PRK:
     Slice.of(bytes).wipe()
     s
   extension (p: PRK)
-    private[kufuli] def read[A](f: Slice^ => A): A = Secret.use(p)(f)
+    private[kufuli] def read[A](f: Slice[Read]^ => A): A = Secret.use(p)(f)
     @targetName("usePrk")
-    def use[A](f: Slice^ => A): UEff[A] = Eff.suspend(Secret.use(p)(f))
+    def use[A](f: Slice[Read]^ => A): UEff[A] = Eff.suspend(Secret.use(p)(f))
     @targetName("useEffPrk")
-    def useEff[E <: Throwable, A](f: Slice^ => Eff[E, A]): Eff[E, A] = secretUseEff(p)(f)
+    def useEff[E <: Throwable, A](f: Slice[Read]^ => Eff[E, A]): Eff[E, A] = secretUseEff(p)(f)
     @targetName("destroyPrk")
     def destroy: UEff[Unit] = Eff.suspend(Secret.destroy(p)())
   end extension

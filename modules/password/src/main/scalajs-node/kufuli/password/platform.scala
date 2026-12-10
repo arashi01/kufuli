@@ -27,6 +27,7 @@ import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
 import scala.scalajs.js.typedarray.Uint8Array
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.UEff
 import boilerplate.nullable.option
@@ -47,7 +48,7 @@ private[password] object nodeArgon2:
 
 private[kufuli] trait Argon2Platform:
   given Argon2 = new Argon2:
-    private[kufuli] def hash(password: Slice, salt: Slice, params: Argon2Params, length: Int): UEff[Array[Byte]] =
+    private[kufuli] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): UEff[Array[Byte]] =
       guard(IO.async_[Array[Byte]] { cb =>
         // Two plaintext password copies exist (the Scala array and the JS buffer); the array is
         // erased as soon as the buffer holds it, the buffer once the primitive answers - and on

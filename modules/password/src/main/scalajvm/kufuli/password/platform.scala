@@ -22,6 +22,7 @@
 // depends on it. Argon2id is memory-hard (ms-class), so hashing runs on the blocking pool.
 package kufuli.password
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import boilerplate.effect.UEff
@@ -30,7 +31,7 @@ import org.bouncycastle.crypto.params.Argon2Parameters
 
 private[kufuli] trait Argon2Platform:
   given Argon2 = new Argon2:
-    private[kufuli] def hash(password: Slice, salt: Slice, params: Argon2Params, length: Int): UEff[Array[Byte]] =
+    private[kufuli] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): UEff[Array[Byte]] =
       Eff.suspendBlocking {
         val p = new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
           .withVersion(Argon2Parameters.ARGON2_VERSION_13)

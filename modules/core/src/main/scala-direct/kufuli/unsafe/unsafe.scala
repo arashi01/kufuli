@@ -22,7 +22,9 @@
 // Absent from the browser artifact.
 package kufuli.unsafe
 
+import boilerplate.Read
 import boilerplate.Slice
+import boilerplate.Write
 import boilerplate.effect.EffResource
 import cats.effect.IO
 import cats.effect.Resource
@@ -33,16 +35,16 @@ import cats.effect.Resource
 // instance. Each engine owns a copy of the key and erases it at release, so the caller's array is
 // the caller's to wipe as soon as the resource is allocated.
 private[unsafe] trait AesBlockEngine:
-  def encrypt(src: Slice, dst: Slice): Unit
+  def encrypt(src: Slice[Read], dst: Slice[Write]): Unit
   def release(): Unit
 
 private[unsafe] trait ChaCha20Engine:
-  def keystream(dst: Slice, nonce: Slice, counter: Int): Unit
+  def keystream(dst: Slice[Write], nonce: Slice[Read], counter: Int): Unit
   def release(): Unit
 
 /** Raw AES-ECB single block (the QUIC AES header-protection primitive). Exactly 16 bytes. */
 trait AesBlock:
-  def encrypt(src: Slice, dst: Slice): Unit
+  def encrypt(src: Slice[Read], dst: Slice[Write]): Unit
 object AesBlock:
   def of(key: Array[Byte]): EffResource[Nothing, AesBlock] =
     require(key.length == 16 || key.length == 24 || key.length == 32, "AES key must be 16/24/32 bytes")
@@ -50,14 +52,14 @@ object AesBlock:
       .make(IO(aesBlockEngine(key)))(e => IO(e.release()))
       .map(e =>
         new AesBlock:
-          def encrypt(src: Slice, dst: Slice): Unit =
+          def encrypt(src: Slice[Read], dst: Slice[Write]): Unit =
             require(src.length == 16 && dst.length >= 16, "AES block is 16 bytes")
             e.encrypt(src, dst)
       )
 
 /** Raw ChaCha20 keystream (the QUIC ChaCha header-protection primitive). */
 trait ChaCha20Stream:
-  def keystream(dst: Slice, nonce: Slice, counter: Int): Unit
+  def keystream(dst: Slice[Write], nonce: Slice[Read], counter: Int): Unit
 object ChaCha20:
   def of(key: Array[Byte]): EffResource[Nothing, ChaCha20Stream] =
     require(key.length == 32, "ChaCha20 key must be 32 bytes")
@@ -65,7 +67,7 @@ object ChaCha20:
       .make(IO(chacha20Engine(key)))(e => IO(e.release()))
       .map(e =>
         new ChaCha20Stream:
-          def keystream(dst: Slice, nonce: Slice, counter: Int): Unit =
+          def keystream(dst: Slice[Write], nonce: Slice[Read], counter: Int): Unit =
             require(nonce.length == 12, "ChaCha20 nonce must be 12 bytes")
             e.keystream(dst, nonce, counter)
       )
@@ -78,7 +80,7 @@ object ChaCha20:
   * one engine and one scratch block, which interleaved calls corrupt. Acquire one per connection.
   */
 trait HeaderProtection:
-  def mask(sample: Slice, out: Slice): Unit // writes 5 bytes at out's start
+  def mask(sample: Slice[Read], out: Slice[Write]): Unit // writes 5 bytes at out's start
 object HeaderProtection:
   def aes(hpKey: Array[Byte]): EffResource[Nothing, HeaderProtection] =
     AesBlock
@@ -88,7 +90,7 @@ object HeaderProtection:
           // One block per handle rather than one per packet: the AES output is 16 bytes and the mask
           // is the first five, so the scratch cannot be the caller's own five-byte buffer.
           private val full = Slice.of(new Array[Byte](16))
-          def mask(sample: Slice, out: Slice): Unit =
+          def mask(sample: Slice[Read], out: Slice[Write]): Unit =
             require(sample.length >= 16 && out.length >= 5, "sample 16 bytes; mask 5 bytes")
             block.encrypt(sample.take(16), full)
             val _ = full.take(5).copyInto(out)
@@ -98,7 +100,7 @@ object HeaderProtection:
       .of(hpKey)
       .map(stream =>
         new HeaderProtection:
-          def mask(sample: Slice, out: Slice): Unit =
+          def mask(sample: Slice[Read], out: Slice[Write]): Unit =
             require(sample.length >= 16 && out.length >= 5, "sample 16 bytes; mask 5 bytes")
             // RFC 9001 section 5.4.4.
             val counter =

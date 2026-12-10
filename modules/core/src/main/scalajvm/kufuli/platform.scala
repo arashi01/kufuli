@@ -40,13 +40,13 @@ private[kufuli] def secretCopy(bytes: Array[Byte]): SecretRepr =
   boilerplate.Secret.fill(bytes.length) { dst =>
     val _ = boilerplate.Slice.of(bytes).copyInto(dst)
   }
-private[kufuli] def secretRead[B](r: SecretRepr)(f: boilerplate.Slice => B): B = boilerplate.Secret.use(r)(f)
+private[kufuli] def secretRead[B](r: SecretRepr)(f: boilerplate.Slice[boilerplate.Read] => B): B = boilerplate.Secret.use(r)(f)
 
 // As `secretRead`, holding the guard across the RETURNED EFFECT rather than only across the call:
 // a continuation that merely builds an effect would otherwise hand the view on to a runtime the
 // guard has already released.
 private[kufuli] def secretReadEff[E <: Throwable, B](r: SecretRepr)(
-  f: boilerplate.Slice => boilerplate.effect.Eff[E, B]
+  f: boilerplate.Slice[boilerplate.Read] => boilerplate.effect.Eff[E, B]
 ): boilerplate.effect.Eff[E, B] = boilerplate.effect.useEff(r)(f)
 private[kufuli] def secretDestroy(r: SecretRepr): Unit = boilerplate.Secret.destroy(r)()
 
@@ -56,7 +56,7 @@ private[kufuli] def keyGenerated(bytes: Array[Byte]): KeyRepr = bytes
 private[kufuli] def secretExportable(r: SecretRepr): Boolean =
   val _ = r
   true
-private[kufuli] def secretMaterial[B](r: SecretRepr)(f: boilerplate.Slice => B): B = boilerplate.Secret.use(r)(f)
+private[kufuli] def secretMaterial[B](r: SecretRepr)(f: boilerplate.Slice[boilerplate.Read] => B): B = boilerplate.Secret.use(r)(f)
 
 private[kufuli] trait RandomPlatform extends jca.RandomDefault
 private[kufuli] trait AeadPlatform extends jca.AeadUniversal, jca.AeadChaCha

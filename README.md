@@ -59,7 +59,7 @@ val aad = Slice.of("user-42".getBytes)
 for
   key   <- AesGcm256.generate                     // SecretKey.of(AesGcm256)(raw) parses a stored key
   box   <- key.seal(Slice.of(accountNumber), aad)
-  plain <- key.open(box, aad)                     // Eff[AuthFailed, Slice]
+  plain <- key.open(box, aad)                     // Eff[AuthFailed, Slice[Write]]
 yield box.bytes                                   // the stored form; SealedBox.parse reads it back
 ```
 

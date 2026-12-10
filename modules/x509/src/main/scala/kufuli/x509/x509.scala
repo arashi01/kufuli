@@ -24,6 +24,7 @@ package kufuli.x509
 
 import scala.annotation.tailrec
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.TypedError
 import boilerplate.ValueCodec
@@ -152,10 +153,10 @@ private[x509] object X509:
   val ekuClientAuth = "1.3.6.1.5.5.7.3.2"
   val ekuOcspSigning = "1.3.6.1.5.5.7.3.9"
 
-  private def eq(a: Slice, b: Array[Byte]): Boolean = a.contentEquals(Slice.of(b))
+  private def eq(a: Slice[Read], b: Array[Byte]): Boolean = a.contentEquals(Slice.of(b))
 
   // The whole AlgorithmIdentifier, because RSASSA-PSS carries its digest in the parameters.
-  private[x509] def sigScheme(s: Slice, algId: DER.Tlv): Option[SigScheme] =
+  private[x509] def sigScheme(s: Slice[Read], algId: DER.Tlv): Option[SigScheme] =
     read(s, algId.contentOff, 0x06, algId.next).toOption.flatMap { t =>
       val oid = s.slice(t.contentOff, t.next)
       if eq(oid, ed25519) then Some(SigScheme.Ed)
@@ -169,7 +170,7 @@ private[x509] object X509:
       else None
     }
 
-  private def hashOid(s: Slice, algId: DER.Tlv): Option[Sha2] =
+  private def hashOid(s: Slice[Read], algId: DER.Tlv): Option[Sha2] =
     read(s, algId.contentOff, 0x06, algId.next).toOption.flatMap[Sha2] { t =>
       val oid = s.slice(t.contentOff, t.next)
       if eq(oid, sha256Oid) then Some(Sha256)
@@ -188,7 +189,7 @@ private[x509] object X509:
   // trailerField [3] }, each with a DEFAULT naming SHA-1. kufuli verifies only the three profiles
   // where MGF1 uses the same SHA-2 digest and the salt is that digest's length; every other
   // parameter set - the SHA-1 defaults included - has no scheme here and fails closed.
-  private def pssHash(s: Slice, off: Int, limit: Int): Option[Sha2] =
+  private def pssHash(s: Slice[Read], off: Int, limit: Int): Option[Sha2] =
     for
       params <- read(s, off, 0x30, limit).toOption
       _ <- Option.when(params.next == limit)(())
@@ -210,7 +211,7 @@ private[x509] object X509:
     yield hash
 
   // trailerField is optional and its only defined value is trailerBCompatible(1).
-  private def trailerIsDefault(s: Slice, off: Int, limit: Int): Option[Unit] =
+  private def trailerIsDefault(s: Slice[Read], off: Int, limit: Int): Option[Unit] =
     if off == limit then Some(())
     else
       for
@@ -275,16 +276,16 @@ private[x509] object X509:
       go(1, 0L)
       sb.toString
 
-  private def read(der: Slice, off: Int, tag: Int): Either[PathInvalid, DER.Tlv] =
+  private def read(der: Slice[Read], off: Int, tag: Int): Either[PathInvalid, DER.Tlv] =
     DER.read(der, off, tag).left.map(_ => PathInvalid.MalformedChain)
 
   // The core reader bounds a TLV by the whole buffer, not by the structure that contains it, so a
   // child claiming a length past its parent would otherwise read a sibling's bytes as its own.
-  private def read(der: Slice, off: Int, tag: Int, limit: Int): Either[PathInvalid, DER.Tlv] =
+  private def read(der: Slice[Read], off: Int, tag: Int, limit: Int): Either[PathInvalid, DER.Tlv] =
     read(der, off, tag).filterOrElse(_.next <= limit, PathInvalid.MalformedChain)
 
   // One TLV occupying the whole slice, for extension values, which carry exactly one encoding.
-  private def only(der: Slice, tag: Int): Either[PathInvalid, DER.Tlv] =
+  private def only(der: Slice[Read], tag: Int): Either[PathInvalid, DER.Tlv] =
     read(der, 0, tag).filterOrElse(_.next == der.length, PathInvalid.MalformedChain)
 
   private def wellFormed(ok: Boolean): Either[PathInvalid, Unit] =
@@ -339,7 +340,7 @@ private[x509] object X509:
     issuerDer: Array[Byte],
     subjectDer: Array[Byte],
     subjectRange: (from: Int, until: Int),
-    innerSigAlg: Slice,
+    innerSigAlg: Slice[Read],
     version: Option[Int],
     notBefore: Long,
     notAfter: Long,
@@ -350,7 +351,7 @@ private[x509] object X509:
   // Version is [0] EXPLICIT and absent for v1. RFC 5280 section 4.1.2.1 admits 0, 1 and 2, but DER
   // omits a DEFAULT value, so a present [0] encoding v1 is an alternative encoding of the same
   // certificate.
-  private def afterVersion(s: Slice, tbs: DER.Tlv): Either[PathInvalid, (next: Int, version: Option[Int])] =
+  private def afterVersion(s: Slice[Read], tbs: DER.Tlv): Either[PathInvalid, (next: Int, version: Option[Int])] =
     if tbs.contentOff < tbs.next && (s(tbs.contentOff) & 0xff) == 0xa0 then
       for
         wrapper <- read(s, tbs.contentOff, 0xa0, tbs.next)
@@ -361,7 +362,7 @@ private[x509] object X509:
       yield (next = wrapper.next, version = Some(n))
     else Right((next = tbs.contentOff, version = None))
 
-  private def tbsFields(s: Slice, tbs: DER.Tlv): Either[PathInvalid, TbsFields] =
+  private def tbsFields(s: Slice[Read], tbs: DER.Tlv): Either[PathInvalid, TbsFields] =
     for
       start <- afterVersion(s, tbs)
       serial <- read(s, start.next, 0x02, tbs.next)
@@ -387,7 +388,7 @@ private[x509] object X509:
     end for
   end tbsFields
 
-  private def parseValidity(s: Slice, validity: DER.Tlv): Either[PathInvalid, (notBefore: Long, notAfter: Long)] =
+  private def parseValidity(s: Slice[Read], validity: DER.Tlv): Either[PathInvalid, (notBefore: Long, notAfter: Long)] =
     def time(off: Int): Either[PathInvalid, (epoch: Long, next: Int)] =
       if off >= validity.next then Left(PathInvalid.MalformedChain)
       else
@@ -409,7 +410,7 @@ private[x509] object X509:
   // optional. `None` is a certificate that carries no extensions; an unreadable TLV is a rejection,
   // because reading past it drops every extension the certificate does carry - a leaf's EKU and SAN
   // included.
-  @tailrec private def scanExtensions(s: Slice, start: Int, end: Int): Either[PathInvalid, Option[DER.Tlv]] =
+  @tailrec private def scanExtensions(s: Slice[Read], start: Int, end: Int): Either[PathInvalid, Option[DER.Tlv]] =
     if start >= end then Right(None)
     else
       val tag = s(start) & 0xff
@@ -433,18 +434,18 @@ private[x509] object X509:
     unhandledCritical: Boolean
   )
 
-  private type ExtStep = (next: Int, id: Slice, acc: Extensions)
+  private type ExtStep = (next: Int, id: Slice[Read], acc: Extensions)
 
   // Extension ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }.
   // Every failure is a rejection: a partial parse leaves an empty EKU list or an absent path-length
   // constraint, both of which read as "unrestricted".
-  private def extensions(s: Slice, exts: Option[DER.Tlv]): Either[PathInvalid, Extensions] =
+  private def extensions(s: Slice[Read], exts: Option[DER.Tlv]): Either[PathInvalid, Extensions] =
     val empty =
       Extensions(san = None, isCa = None, maxPathLen = None, ekus = Nil, keyCertSign = None, constraints = None, unhandledCritical = false)
     exts match
       case None      => Right(empty)
       case Some(seq) =>
-        @tailrec def go(pos: Int, seen: List[Slice], acc: Extensions): Either[PathInvalid, Extensions] =
+        @tailrec def go(pos: Int, seen: List[Slice[Read]], acc: Extensions): Either[PathInvalid, Extensions] =
           if pos >= seq.next then Right(acc)
           else
             readExtension(s, pos, seq.next, seen, acc) match
@@ -453,7 +454,7 @@ private[x509] object X509:
         go(seq.contentOff, Nil, empty)
   end extensions
 
-  private def readExtension(s: Slice, pos: Int, limit: Int, seen: List[Slice], acc: Extensions): Either[PathInvalid, ExtStep] =
+  private def readExtension(s: Slice[Read], pos: Int, limit: Int, seen: List[Slice[Read]], acc: Extensions): Either[PathInvalid, ExtStep] =
     for
       ext <- read(s, pos, 0x30, limit)
       oid <- read(s, ext.contentOff, 0x06, ext.next)
@@ -470,7 +471,7 @@ private[x509] object X509:
   // DER omits a DEFAULT FALSE and encodes TRUE as 0xFF, so an explicit FALSE or any other content
   // is a second encoding of a value that already has exactly one - the raw material of a parser
   // differential.
-  private def booleanFlag(s: Slice, off: Int, limit: Int): Either[PathInvalid, (set: Boolean, next: Int)] =
+  private def booleanFlag(s: Slice[Read], off: Int, limit: Int): Either[PathInvalid, (set: Boolean, next: Int)] =
     if off < limit && (s(off) & 0xff) == 0x01 then
       read(s, off, 0x01, limit).flatMap { b =>
         if b.contentLen != 1 || (s(b.contentOff) & 0xff) != 0xff then Left(PathInvalid.MalformedChain)
@@ -478,10 +479,10 @@ private[x509] object X509:
       }
     else Right((set = false, next = off))
 
-  private def criticality(s: Slice, off: Int, limit: Int): Either[PathInvalid, (critical: Boolean, next: Int)] =
+  private def criticality(s: Slice[Read], off: Int, limit: Int): Either[PathInvalid, (critical: Boolean, next: Int)] =
     booleanFlag(s, off, limit).map(b => (critical = b.set, next = b.next))
 
-  private def absorb(value: Slice, oid: Slice, critical: Boolean, acc: Extensions): Either[PathInvalid, Extensions] =
+  private def absorb(value: Slice[Read], oid: Slice[Read], critical: Boolean, acc: Extensions): Either[PathInvalid, Extensions] =
     if eq(oid, oidSan) then parseSan(value).map(san => acc.copy(san = Some(san)))
     else if eq(oid, oidBasicConstraints) then
       parseBasicConstraints(value).map(bc => acc.copy(isCa = Some(bc.isCa), maxPathLen = bc.maxPathLen))
@@ -492,14 +493,14 @@ private[x509] object X509:
 
   // IA5String is 7-bit: decoding a high byte as US-ASCII substitutes a replacement character, which
   // folds two distinct names onto one string.
-  private def ia5(s: Slice, t: DER.Tlv): Option[String] =
+  private def ia5(s: Slice[Read], t: DER.Tlv): Option[String] =
     val raw = s.slice(t.contentOff, t.next).toArray
     if raw.forall(_ >= 0) then Some(new String(raw, "US-ASCII")) else None
 
   // GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName. Every form is read: the four with no
   // RFC 5280 matching rule, and URI, only as presence, which is what the fail-closed conjunction
   // consumes.
-  private def parseSan(value: Slice): Either[PathInvalid, San] =
+  private def parseSan(value: Slice[Read]): Either[PathInvalid, San] =
     @tailrec def go(pos: Int, limit: Int, count: Int, acc: San): Either[PathInvalid, San] =
       if pos >= limit then Right(acc)
       else if count >= maxNames then Left(PathInvalid.MalformedChain)
@@ -526,7 +527,7 @@ private[x509] object X509:
     end for
   end parseSan
 
-  private def sanEntry(s: Slice, tag: Int, t: DER.Tlv, acc: San): Either[PathInvalid, San] =
+  private def sanEntry(s: Slice[Read], tag: Int, t: DER.Tlv, acc: San): Either[PathInvalid, San] =
     // RFC 5280 section 4.2.1.6 gives no meaning to a zero-length GeneralName; reading one as a name
     // that matches nothing, or everything, is the choice Go's CVE-2026-27138 made.
     if t.contentLen == 0 then Left(PathInvalid.MalformedChain)
@@ -553,7 +554,7 @@ private[x509] object X509:
 
   // NameConstraints ::= SEQUENCE { permittedSubtrees [0] GeneralSubtrees OPTIONAL,
   // excludedSubtrees [1] GeneralSubtrees OPTIONAL }, each SEQUENCE SIZE (1..MAX).
-  private def parseNameConstraints(value: Slice): Either[PathInvalid, NameConstraints] =
+  private def parseNameConstraints(value: Slice[Read]): Either[PathInvalid, NameConstraints] =
     for
       seq <- only(value, 0x30)
       _ <- wellFormed(seq.contentOff < seq.next)
@@ -562,7 +563,7 @@ private[x509] object X509:
       _ <- wellFormed(excluded.next == seq.next)
     yield NameConstraints(permitted.subtrees, excluded.subtrees)
 
-  private def subtreeList(s: Slice, pos: Int, limit: Int, tag: Int): Either[PathInvalid, (subtrees: Subtrees, next: Int)] =
+  private def subtreeList(s: Slice[Read], pos: Int, limit: Int, tag: Int): Either[PathInvalid, (subtrees: Subtrees, next: Int)] =
     if pos < limit && (s(pos) & 0xff) == tag then
       for
         wrapper <- read(s, pos, tag, limit)
@@ -571,7 +572,7 @@ private[x509] object X509:
       yield (subtrees = list, next = wrapper.next)
     else Right((subtrees = Subtrees.empty, next = pos))
 
-  @tailrec private def subtrees(s: Slice, pos: Int, limit: Int, count: Int, acc: Subtrees): Either[PathInvalid, Subtrees] =
+  @tailrec private def subtrees(s: Slice[Read], pos: Int, limit: Int, count: Int, acc: Subtrees): Either[PathInvalid, Subtrees] =
     if pos >= limit then Right(acc)
     else if count >= maxSubtrees then Left(PathInvalid.MalformedChain)
     else
@@ -590,7 +591,7 @@ private[x509] object X509:
         case Left(e)  => Left(e)
         case Right(t) => subtrees(s, t.next, limit, count + 1, t.acc)
 
-  private def subtreeBase(s: Slice, tag: Int, t: DER.Tlv, acc: Subtrees): Either[PathInvalid, Subtrees] =
+  private def subtreeBase(s: Slice[Read], tag: Int, t: DER.Tlv, acc: Subtrees): Either[PathInvalid, Subtrees] =
     tag match
       case 0x82 => ia5(s, t).filter(Names.validDnsBase).toRight(PathInvalid.MalformedChain).map(b => acc.copy(dns = b :: acc.dns))
       case 0x87 => ipSubtree(s, t).map(sub => acc.copy(ips = sub :: acc.ips))
@@ -608,7 +609,7 @@ private[x509] object X509:
     at < 0 || base.indexOf('@', at + 1) < 0
 
   // The address and its mask, as one value of twice the family's width.
-  private def ipSubtree(s: Slice, t: DER.Tlv): Either[PathInvalid, IpSubtree] =
+  private def ipSubtree(s: Slice[Read], t: DER.Tlv): Either[PathInvalid, IpSubtree] =
     val raw = s.slice(t.contentOff, t.next)
     if raw.length != 8 && raw.length != 32 then Left(PathInvalid.MalformedChain)
     else
@@ -620,21 +621,21 @@ private[x509] object X509:
       yield IpSubtree(base.bits, mask.bits)
 
   // Name ::= RDNSequence ::= SEQUENCE OF RelativeDistinguishedName ::= SET OF AttributeTypeAndValue.
-  private def distinguishedName(s: Slice, from: Int, until: Int): Either[PathInvalid, List[List[Ava]]] =
+  private def distinguishedName(s: Slice[Read], from: Int, until: Int): Either[PathInvalid, List[List[Ava]]] =
     for
       seq <- read(s, from, 0x30, until)
       _ <- wellFormed(seq.next == until)
       rdns <- rdnSequence(s, seq.contentOff, seq.next, Nil)
     yield rdns
 
-  @tailrec private def rdnSequence(s: Slice, pos: Int, limit: Int, acc: List[List[Ava]]): Either[PathInvalid, List[List[Ava]]] =
+  @tailrec private def rdnSequence(s: Slice[Read], pos: Int, limit: Int, acc: List[List[Ava]]): Either[PathInvalid, List[List[Ava]]] =
     if pos >= limit then Right(acc.reverse)
     else
       read(s, pos, 0x31, limit).flatMap(set => avas(s, set.contentOff, set.next, Nil).map(list => (rdn = list, next = set.next))) match
         case Left(e)  => Left(e)
         case Right(t) => rdnSequence(s, t.next, limit, t.rdn :: acc)
 
-  @tailrec private def avas(s: Slice, pos: Int, limit: Int, acc: List[Ava]): Either[PathInvalid, List[Ava]] =
+  @tailrec private def avas(s: Slice[Read], pos: Int, limit: Int, acc: List[Ava]): Either[PathInvalid, List[Ava]] =
     if pos >= limit then Right(acc.reverse)
     else
       val step =
@@ -654,7 +655,7 @@ private[x509] object X509:
         case Right(t) => avas(s, t.next, limit, t.ava :: acc)
 
   // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }.
-  private def parseBasicConstraints(value: Slice): Either[PathInvalid, (isCa: Boolean, maxPathLen: Option[Int])] =
+  private def parseBasicConstraints(value: Slice[Read]): Either[PathInvalid, (isCa: Boolean, maxPathLen: Option[Int])] =
     def ca(off: Int, limit: Int): Either[PathInvalid, (set: Boolean, next: Int)] = booleanFlag(value, off, limit)
     def pathLen(off: Int, limit: Int): Either[PathInvalid, Option[Int]] =
       if off < limit && (value(off) & 0xff) == 0x02 then
@@ -668,7 +669,7 @@ private[x509] object X509:
   end parseBasicConstraints
 
   // A small non-negative DER INTEGER (pathLenConstraint is 0..a handful); reject negative/oversize.
-  private def smallInteger(s: Slice, t: DER.Tlv): Option[Int] =
+  private def smallInteger(s: Slice[Read], t: DER.Tlv): Option[Int] =
     val raw = s.slice(t.contentOff, t.next).toArray
     // A padding octet a minimal encoding would not carry is a second encoding of the same value,
     // which is how two readers of one certificate are made to disagree about a version or a length.
@@ -676,7 +677,7 @@ private[x509] object X509:
     else if raw.length > 1 && raw(0) == 0.toByte && (raw(1) & 0x80) == 0 then None
     else Some(raw.foldLeft(0)((a, b) => (a << 8) | (b & 0xff)))
 
-  private def parseEku(value: Slice): Either[PathInvalid, List[String]] =
+  private def parseEku(value: Slice[Read]): Either[PathInvalid, List[String]] =
     @tailrec def go(pos: Int, limit: Int, acc: List[String]): Either[PathInvalid, List[String]] =
       if pos >= limit then Right(acc.reverse)
       else
@@ -687,7 +688,7 @@ private[x509] object X509:
 
   // KeyUsage ::= BIT STRING, keyCertSign at bit 5 (RFC 5280 section 4.2.1.3). The unused-bit count
   // applies to the final octet, so a bit past the encoded length is absent rather than clear.
-  private def parseKeyUsage(value: Slice): Either[PathInvalid, Boolean] =
+  private def parseKeyUsage(value: Slice[Read]): Either[PathInvalid, Boolean] =
     only(value, 0x03).flatMap { bits =>
       val unused = if bits.contentLen >= 1 then value(bits.contentOff) & 0xff else 8
       if unused > 7 then Left(PathInvalid.MalformedChain)
@@ -1119,7 +1120,7 @@ private object engine:
           .mapError(X509.keyFailure)
           .flatMap(key => verifyBy(scheme, key, Slice.of(sub.tbs), sub.signature).mapError(_ => PathInvalid.BadSignature))
 
-  private[x509] def verifyBy(scheme: SigScheme, key: ImportedPublicKey, tbs: Slice, sig: Array[Byte]): Eff[SignatureRejected, Unit] =
+  private[x509] def verifyBy(scheme: SigScheme, key: ImportedPublicKey, tbs: Slice[Read], sig: Array[Byte]): Eff[SignatureRejected, Unit] =
     (scheme, key) match
       case (SigScheme.Ed, ImportedPublicKey.Ed(k)) =>
         Eff.from(Signature.of(Ed25519)(sig)).mapError(_ => SignatureRejected).flatMap(s => k.verify(tbs, s))
@@ -1135,7 +1136,7 @@ private object engine:
   private def ecVerify[C <: EcCurve](
     curve: EcSpec[C],
     key: PublicKey[C],
-    tbs: Slice,
+    tbs: Slice[Read],
     sig: Array[Byte],
     hash: Sha2
   )(using Verifying[C]): Eff[SignatureRejected, Unit] =
@@ -1187,7 +1188,7 @@ object OCSP:
   )
 
   // Everything a verified decision reads, taken in one pass over the response.
-  final private case class Basic(tbs: Slice, scheme: SigScheme, signature: Array[Byte], certs: List[Array[Byte]], entries: List[Entry])
+  final private case class Basic(tbs: Slice[Read], scheme: SigScheme, signature: Array[Byte], certs: List[Array[Byte]], entries: List[Entry])
 
   // A response outside its own validity window asserts nothing about now, so its `Good` is not
   // honoured; `Revoked` stands, since ageing does not undo a revocation.
@@ -1225,7 +1226,7 @@ object OCSP:
   // Every element is bounded by the one that contains it: the shared reader bounds a TLV by the
   // whole buffer, so a child claiming a length past its parent would otherwise read a sibling's
   // bytes - here, entries from outside the region the signature covers.
-  private def basic(s: Slice, afterStatus: Int, limit: Int, at: Long): Either[PathInvalid, Basic] =
+  private def basic(s: Slice[Read], afterStatus: Int, limit: Int, at: Long): Either[PathInvalid, Basic] =
     val structure =
       for
         rb <- within(s, afterStatus, 0xa0, limit) // responseBytes [0] EXPLICIT
@@ -1268,7 +1269,7 @@ object OCSP:
   // does not matter.
   private inline val maxEntries = 64
 
-  private def readEntries(s: Slice, off: Int, end: Int, at: Long, acc: List[Entry]): Either[PathInvalid, List[Entry]] =
+  private def readEntries(s: Slice[Read], off: Int, end: Int, at: Long, acc: List[Entry]): Either[PathInvalid, List[Entry]] =
     if off >= end then Right(acc.reverse)
     else if acc.length >= maxEntries then Left(PathInvalid.LimitExceeded)
     else
@@ -1317,7 +1318,7 @@ object OCSP:
   private val oidSha384 = Array[Byte](0x60, 0x86.toByte, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02)
   private val oidSha512 = Array[Byte](0x60, 0x86.toByte, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03)
 
-  private def digestBy(oid: Array[Byte], data: Slice): Eff[PathInvalid, Option[Digest]] =
+  private def digestBy(oid: Array[Byte], data: Slice[Read]): Eff[PathInvalid, Option[Digest]] =
     val id = Slice.of(oid)
     if id.contentEquals(Slice.of(oidSha1)) then Sha1.digest(data).map(Some(_))
     else if id.contentEquals(Slice.of(oidSha256)) then Sha256.digest(data).map(Some(_))
@@ -1328,7 +1329,7 @@ object OCSP:
   // CertID ::= SEQUENCE { hashAlgorithm AlgorithmIdentifier, issuerNameHash OCTET STRING,
   // issuerKeyHash OCTET STRING, serialNumber INTEGER }.
   private def certIdentity(
-    s: Slice,
+    s: Slice[Read],
     certId: DER.Tlv
   ): Either[InvalidKey, (hashOid: Array[Byte], nameHash: Array[Byte], keyHash: Array[Byte], serial: Array[Byte])] =
     for
@@ -1348,7 +1349,7 @@ object OCSP:
   // the signature attempts an unauthenticated response can demand.
   private inline val maxResponderCerts = 8
 
-  private def responderCerts(s: Slice, off: Int, end: Int): Either[InvalidKey, List[Array[Byte]]] =
+  private def responderCerts(s: Slice[Read], off: Int, end: Int): Either[InvalidKey, List[Array[Byte]]] =
     if off >= end || (s(off) & 0xff) != 0xa0 then Right(Nil)
     else
       for
@@ -1357,7 +1358,7 @@ object OCSP:
         certs <- readCerts(s, list.contentOff, list.next, Nil)
       yield certs
 
-  @tailrec private def readCerts(s: Slice, off: Int, end: Int, acc: List[Array[Byte]]): Either[InvalidKey, List[Array[Byte]]] =
+  @tailrec private def readCerts(s: Slice[Read], off: Int, end: Int, acc: List[Array[Byte]]): Either[InvalidKey, List[Array[Byte]]] =
     if off >= end || acc.length >= maxResponderCerts then Right(acc.reverse)
     else
       DER.read(s, off, 0x30) match
@@ -1403,7 +1404,7 @@ object OCSP:
 
   // ResponseData ::= SEQUENCE { version [0] OPTIONAL, responderID CHOICE([1] byName/[2] byKey),
   // producedAt GeneralizedTime, responses SEQUENCE OF SingleResponse, ... }.
-  private def toResponses(s: Slice, tbs: DER.Tlv): Either[InvalidKey, DER.Tlv] =
+  private def toResponses(s: Slice[Read], tbs: DER.Tlv): Either[InvalidKey, DER.Tlv] =
     def tagAt(off: Int): Int = if off < tbs.next then s(off) & 0xff else -1
     val afterVersion =
       if tagAt(tbs.contentOff) == 0xa0 then within(s, tbs.contentOff, 0xa0, tbs.next).map(_.next)
@@ -1416,7 +1417,7 @@ object OCSP:
 
   // CertStatus ::= CHOICE { good [0] IMPLICIT NULL, revoked [1] IMPLICIT RevokedInfo,
   // unknown [2] IMPLICIT UnknownInfo }. RevokedInfo's first field is revocationTime GeneralizedTime.
-  private def statusTag(s: Slice, off: Int, end: Int): Either[InvalidKey, (value: OCSP.Status, next: Int)] =
+  private def statusTag(s: Slice[Read], off: Int, end: Int): Either[InvalidKey, (value: OCSP.Status, next: Int)] =
     if off >= end then Left(InvalidKey.Malformed)
     else
       (s(off) & 0xff) match
@@ -1440,7 +1441,7 @@ object OCSP:
   // nextUpdate [0] EXPLICIT GeneralizedTime OPTIONAL, singleExtensions [1] EXPLICIT OPTIONAL }.
   // An absent nextUpdate means the responder has newer information at all times (RFC 6960 section
   // 4.2.2.1), so only the lower bound applies.
-  private def fresh(s: Slice, off: Int, end: Int, at: Long): Either[InvalidKey, Boolean] =
+  private def fresh(s: Slice[Read], off: Int, end: Int, at: Long): Either[InvalidKey, Boolean] =
     for
       tu <- within(s, off, 0x18, end)
       from <- generalizedTime(s, tu)
@@ -1453,9 +1454,9 @@ object OCSP:
         else Right(None)
     yield at >= from && until.forall(at <= _)
 
-  private def generalizedTime(s: Slice, t: DER.Tlv): Either[InvalidKey, Long] =
+  private def generalizedTime(s: Slice[Read], t: DER.Tlv): Either[InvalidKey, Long] =
     val str = new String(s.slice(t.contentOff, t.next).toArray, "US-ASCII")
     X509.parseTime(str, generalized = true).toRight(InvalidKey.Malformed)
 
-  private def within(s: Slice, off: Int, tag: Int, limit: Int): Either[InvalidKey, DER.Tlv] = DER.within(s, off, tag, limit)
+  private def within(s: Slice[Read], off: Int, tag: Int, limit: Int): Either[InvalidKey, DER.Tlv] = DER.within(s, off, tag, limit)
 end OCSP

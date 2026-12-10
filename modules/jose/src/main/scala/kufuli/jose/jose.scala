@@ -29,6 +29,7 @@ import scala.annotation.tailrec
 import scala.annotation.targetName
 import scala.concurrent.duration.FiniteDuration
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.TypedError
 import boilerplate.ValueCodec
@@ -409,7 +410,7 @@ object JWT:
   private def headerJson(alg: JwsAlg, kid: Option[String]): String =
     Json.obj(("alg" -> Json.str(alg.name)) :: kid.map(k => "kid" -> Json.str(k)).toList)
 
-  private def signingInput(header: String, payload: String): (String, Slice) =
+  private def signingInput(header: String, payload: String): (String, Slice[Read]) =
     val s = Base64Url.encode(header.getBytes("UTF-8")) + "." + Base64Url.encode(payload.getBytes("UTF-8"))
     (s, Slice.of(s.getBytes("US-ASCII")))
 
@@ -482,7 +483,7 @@ object JWT:
     kid: Option[String],
     header: Map[String, JoseValue],
     payload: Map[String, JoseValue],
-    input: Slice,
+    input: Slice[Read],
     signature: Array[Byte]
   )
 
@@ -906,7 +907,7 @@ object JwkSet:
     def json: String = set.keys.map(_.json).mkString("""{"keys":[""", ",", "]}")
 end JwkSet
 
-private def canonJson(fields: List[(String, String)]): Slice =
+private def canonJson(fields: List[(String, String)]): Slice[Read] =
   Slice.of(fields.map((k, v) => s"\"$k\":$v").mkString("{", ",", "}").getBytes("UTF-8"))
 extension (pub: PublicKey[Ed25519])
   /** RFC 7638 JWK thumbprint (SHA-256 default). The explicit-spec overload admits Sha1 for

@@ -22,6 +22,7 @@ package kufuli
 
 import scala.annotation.tailrec
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.codec
 
@@ -110,7 +111,7 @@ private[kufuli] object DER:
   // form, and any out-of-bounds claim. Shortest-form matters beyond pedantry: a long-form encoding
   // of a small length shifts every subsequent offset, which is how a fixed-prefix reader above this
   // one can be steered onto the wrong bytes.
-  private[kufuli] def read(der: Slice, off: Int, tag: Int): Either[InvalidKey, Tlv] =
+  private[kufuli] def read(der: Slice[Read], off: Int, tag: Int): Either[InvalidKey, Tlv] =
     if off + 2 > der.length then Left(InvalidKey.Malformed)
     else if (der(off) & 0xff) != tag then Left(InvalidKey.Malformed)
     else
@@ -134,15 +135,15 @@ private[kufuli] object DER:
     * bounds only by the whole buffer, so a child claiming a length past its parent would otherwise
     * count bytes the parent does not carry.
     */
-  private[kufuli] def within(der: Slice, off: Int, tag: Int, limit: Int): Either[InvalidKey, Tlv] =
+  private[kufuli] def within(der: Slice[Read], off: Int, tag: Int, limit: Int): Either[InvalidKey, Tlv] =
     read(der, off, tag).filterOrElse(_.next <= limit, InvalidKey.Malformed)
 
-  private def oidAt(der: Slice, off: Int): Either[InvalidKey, (Slice, Int)] =
+  private def oidAt(der: Slice[Read], off: Int): Either[InvalidKey, (Slice[Read], Int)] =
     read(der, off, 0x06).map(t => (der.slice(t.contentOff, t.next), t.next))
 
-  private def matches(oid: Slice, expected: Array[Byte]): Boolean = oid.contentEquals(Slice.of(expected))
+  private def matches(oid: Slice[Read], expected: Array[Byte]): Boolean = oid.contentEquals(Slice.of(expected))
 
-  private def dispatch(der: Slice, algIdOff: Int): Either[InvalidKey, Alg] =
+  private def dispatch(der: Slice[Read], algIdOff: Int): Either[InvalidKey, Alg] =
     read(der, algIdOff, 0x30).flatMap { algId =>
       oidAt(der, algId.contentOff).flatMap { (oid, next) =>
         if matches(oid, oidEd) then Right(Alg.Ed)
@@ -162,22 +163,22 @@ private[kufuli] object DER:
   // The outer SEQUENCE must span the whole slice. Anything appended past it is a second encoding
   // the peek never sees: the family dispatch would report the prefix's algorithm while a permissive
   // backend parses the prefix and ignores the suffix, so two readers disagree about one blob.
-  private def whole(der: Slice, outer: Tlv): Either[InvalidKey, Unit] =
+  private def whole(der: Slice[Read], outer: Tlv): Either[InvalidKey, Unit] =
     if outer.next == der.length then Right(()) else Left(InvalidKey.Malformed)
 
   /** Peeks the AlgorithmIdentifier of a SubjectPublicKeyInfo blob. */
-  def peekSpki(der: Slice): Either[InvalidKey, Alg] =
+  def peekSpki(der: Slice[Read]): Either[InvalidKey, Alg] =
     read(der, 0, 0x30).flatMap(outer => whole(der, outer).flatMap(_ => dispatch(der, outer.contentOff)))
 
   /** Peeks the AlgorithmIdentifier of a PKCS#8 PrivateKeyInfo blob (skips the version INTEGER). */
-  def peekPkcs8(der: Slice): Either[InvalidKey, Alg] =
+  def peekPkcs8(der: Slice[Read]): Either[InvalidKey, Alg] =
     read(der, 0, 0x30).flatMap(outer => whole(der, outer).flatMap(_ => read(der, outer.contentOff, 0x02).flatMap(v => dispatch(der, v.next))))
 
   /** The subjectPublicKey octets of an SPKI, located by walking the encoding: the
     * AlgorithmIdentifier is variable-length, so any fixed prefix length reads the wrong bytes for a
     * blob that is valid but not byte-identical to kufuli's own template.
     */
-  def spkiPublicBits(der: Slice): Either[InvalidKey, Slice] =
+  def spkiPublicBits(der: Slice[Read]): Either[InvalidKey, Slice[Read]] =
     for
       outer <- read(der, 0, 0x30)
       _ <- whole(der, outer)
@@ -194,20 +195,20 @@ private[kufuli] object DER:
     * Applied to a backend's own canonical re-marshalling this is what binds an import to the family
     * the caller asked for: every provider here infers the family from the encoding instead.
     */
-  def requireSpki(der: Slice, alg: Alg): Either[InvalidKey, Unit] =
+  def requireSpki(der: Slice[Read], alg: Alg): Either[InvalidKey, Unit] =
     peekSpki(der).flatMap(found => if found == alg then Right(()) else Left(InvalidKey.Malformed))
 
   /** As [[requireSpki]], over a PKCS#8 PrivateKeyInfo. */
-  def requirePkcs8(der: Slice, alg: Alg): Either[InvalidKey, Unit] =
+  def requirePkcs8(der: Slice[Read], alg: Alg): Either[InvalidKey, Unit] =
     peekPkcs8(der).flatMap(found => if found == alg then Right(()) else Left(InvalidKey.Malformed))
 
   /** True when one definite-length TLV of `tag` spans the whole slice - the anti-ambiguity check a
     * permissive backend does not make for itself.
     */
-  def spansWhole(der: Slice, tag: Int): Boolean = read(der, 0, tag).exists(_.next == der.length)
+  def spansWhole(der: Slice[Read], tag: Int): Boolean = read(der, 0, tag).exists(_.next == der.length)
 
   /** As [[spkiPublicBits]], additionally requiring the family's exact point length. */
-  def spkiPublicBits(der: Slice, length: Int): Either[InvalidKey, Slice] =
+  def spkiPublicBits(der: Slice[Read], length: Int): Either[InvalidKey, Slice[Read]] =
     spkiPublicBits(der).flatMap(point => if point.length == length then Right(point) else Left(InvalidKey.WrongLength(length, point.length)))
 
   // Fixed encoding templates (RFC 8410 / RFC 5480 layouts) for byte-backed backends that build and
@@ -323,7 +324,7 @@ private[kufuli] object DER:
   private[kufuli] val nullValue: Array[Byte] = Array[Byte](0x05, 0x00)
 
   /** Strict template match: `prefix ++ payload(payloadLen)`, for byte-backed key imports. */
-  private[kufuli] def payload(der: Slice, prefix: Array[Byte], payloadLen: Int): Either[InvalidKey, Slice] =
+  private[kufuli] def payload(der: Slice[Read], prefix: Array[Byte], payloadLen: Int): Either[InvalidKey, Slice[Read]] =
     if der.length == prefix.length + payloadLen && der.take(prefix.length).contentEquals(Slice.of(prefix))
     then Right(der.drop(prefix.length))
     else Left(InvalidKey.Malformed)

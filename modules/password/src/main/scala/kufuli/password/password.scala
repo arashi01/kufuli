@@ -22,6 +22,7 @@ package kufuli.password
 
 import scala.annotation.targetName
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.TypedError
 import boilerplate.codec
@@ -102,7 +103,7 @@ trait Argon2:
   // `length` is the RFC 9106 tag length: an N-byte tag is NOT a prefix of a longer one, so the
   // KDF door below cannot truncate - the primitive takes the length (every backend does: the
   // BouncyCastle generator, libargon2 hashlen, node tagLength).
-  private[kufuli] def hash(password: Slice, salt: Slice, params: Argon2Params, length: Int): UEff[Array[Byte]]
+  private[kufuli] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): UEff[Array[Byte]]
 
 // The provider is per-platform (JVM = BouncyCastle, Native = libargon2, Node >= 24.7) but its
 // presence is uniform across the module's platforms; the companion extends a per-platform trait
@@ -115,7 +116,7 @@ object Argon2 extends Argon2Platform:
     * salt, params) triple names one key, so a restart re-derives the same key. Cost class: ms-class
     * by design (memory-hard); runs on the consumer's offload lane.
     */
-  def deriveKey[A <: SymmetricAlgorithm](passphrase: Slice, salt: Slice, params: Argon2Params, as: SymmetricSpec[A])(using
+  def deriveKey[A <: SymmetricAlgorithm](passphrase: Slice[Read], salt: Slice[Read], params: Argon2Params, as: SymmetricSpec[A])(using
     a: Argon2
   ): Eff[InvalidParams, SecretKey[A]] =
     if salt.length < Phc.minimumSaltBytes then Eff.fail(InvalidParams)

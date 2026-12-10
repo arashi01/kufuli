@@ -20,7 +20,9 @@
  */
 package kufuli.tests
 
+import boilerplate.Read
 import boilerplate.Slice
+import boilerplate.Write
 import boilerplate.effect.*
 
 import kufuli.*
@@ -86,9 +88,9 @@ class SharedCodeSuite extends munit.CatsEffectSuite:
     // spans the operation makes it raise, a guard that spans the call lets it through.
     val target = aesKey
     val racing = new Wrap[AesKw256]:
-      private[kufuli] def wrap(k: SecretKey[AesKw256], t: Slice): UEff[Slice] =
+      private[kufuli] def wrap(k: SecretKey[AesKw256], t: Slice[Read]): UEff[Slice[Write]] =
         target.destroy.map(_ => Slice.of(t.toArray))
-      private[kufuli] def unwrap(k: SecretKey[AesKw256], w: Slice): Eff[UnwrapFailed, Slice] =
+      private[kufuli] def unwrap(k: SecretKey[AesKw256], w: Slice[Read]): Eff[UnwrapFailed, Slice[Write]] =
         Eff.suspend(Slice.of(w.toArray))
     for
       outcome <- kekKey.wrap(target)(using racing, AesKw256).absolve.attempt

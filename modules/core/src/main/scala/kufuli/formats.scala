@@ -23,6 +23,7 @@
 // representation indistinguishable and every parameter-type-selected overload becomes ambiguous.
 package kufuli
 
+import boilerplate.Read
 import boilerplate.Slice
 
 // Each type OWNS its octets: construction copies in and `bytes` copies out, so the buffer behind
@@ -38,10 +39,10 @@ opaque type Raw = Array[Byte]
 
 object Raw:
   def apply(bytes: IArray[Byte]): Raw = Array.from(bytes.iterator)
-  def apply(bytes: Slice): Raw = bytes.toArray
+  def apply(bytes: Slice[Read]): Raw = bytes.toArray
   extension (r: Raw)
     def bytes: IArray[Byte] = IArray.from(r: Array[Byte])
-    private[kufuli] def slice: Slice = Slice.of(r)
+    private[kufuli] def slice: Slice[Read] = Slice.of(r)
 
 /** A SEC 1 section 2.3.3 elliptic-curve point encoding. Construction is the caller's claim about
   * bytes in hand, not a validation - the import door parses.
@@ -50,10 +51,10 @@ opaque type SEC1 = Array[Byte]
 
 object SEC1:
   def apply(bytes: IArray[Byte]): SEC1 = Array.from(bytes.iterator)
-  def apply(bytes: Slice): SEC1 = bytes.toArray
+  def apply(bytes: Slice[Read]): SEC1 = bytes.toArray
   extension (p: SEC1)
     def bytes: IArray[Byte] = IArray.from(p: Array[Byte])
-    private[kufuli] def slice: Slice = Slice.of(p)
+    private[kufuli] def slice: Slice[Read] = Slice.of(p)
 
 /** A SubjectPublicKeyInfo (RFC 5280 section 4.1.2.7) DER document. Construction is the caller's
   * claim about bytes in hand, not a validation - the import door parses.
@@ -62,10 +63,10 @@ opaque type SPKI = Array[Byte]
 
 object SPKI:
   def apply(bytes: IArray[Byte]): SPKI = Array.from(bytes.iterator)
-  def apply(bytes: Slice): SPKI = bytes.toArray
+  def apply(bytes: Slice[Read]): SPKI = bytes.toArray
   extension (d: SPKI)
     def bytes: IArray[Byte] = IArray.from(d: Array[Byte])
-    private[kufuli] def slice: Slice = Slice.of(d)
+    private[kufuli] def slice: Slice[Read] = Slice.of(d)
 
 /** A PrivateKeyInfo (RFC 5958) DER document: plaintext private-key material, including an RSA key's
   * `d`, `p` and `q`. Construction is the caller's claim about bytes in hand, not a validation - the
@@ -75,7 +76,7 @@ opaque type PKCS8 = Array[Byte]
 
 object PKCS8:
   def apply(bytes: IArray[Byte]): PKCS8 = Array.from(bytes.iterator)
-  def apply(bytes: Slice): PKCS8 = bytes.toArray
+  def apply(bytes: Slice[Read]): PKCS8 = bytes.toArray
   extension (d: PKCS8)
     def bytes: IArray[Byte] = IArray.from(d: Array[Byte])
 
@@ -84,5 +85,5 @@ object PKCS8:
       * text of any PEM encoding, are the caller's to erase in turn.
       */
     def wipe(): Unit = Slice.of(d).wipe()
-    private[kufuli] def slice: Slice = Slice.of(d)
+    private[kufuli] def slice: Slice[Read] = Slice.of(d)
 end PKCS8

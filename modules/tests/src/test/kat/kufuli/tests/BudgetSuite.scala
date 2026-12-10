@@ -20,6 +20,7 @@
  */
 package kufuli.tests
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.*
 import cats.effect.IO
@@ -29,7 +30,7 @@ import kufuli.tests.support.*
 
 class BudgetSuite extends munit.CatsEffectSuite:
 
-  private def nonce(b: Byte): Slice = Slice.of(Array[Byte](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b))
+  private def nonce(b: Byte): Slice[Read] = Slice.of(Array[Byte](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b))
 
   test("AeadLimits: key.cipher applies the algorithm's per-algorithm default budget") {
     for

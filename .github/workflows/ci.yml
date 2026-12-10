@@ -118,8 +118,6 @@ jobs:
             runner: ubuntu-24.04-arm
             dockerImage: shuwariafrica/el10-jdk:25
             link: dynamic
-          # The fully-static musl rows below await scala-native#4934 (static-musl new-thread SIGSEGV,
-          # unreleased as of 0.5.12); the `Verify static linkage` step stays for their return.
           - target: linux-musl-x86_64
             runner: ubuntu-24.04
             dockerImage: shuwariafrica/alpine-jdk:25
@@ -128,18 +126,15 @@ jobs:
             runner: ubuntu-24.04-arm
             dockerImage: shuwariafrica/alpine-jdk:25
             link: dynamic
-          # - target: linux-musl-x86_64-static
-          #   runner: ubuntu-24.04
-          #   dockerImage: shuwariafrica/alpine-jdk:25
-          #   link: static
-          #   continueOnError: true
-          # - target: linux-musl-aarch64-static
-          #   runner: ubuntu-24.04-arm
-          #   dockerImage: shuwariafrica/alpine-jdk:25
-          #   link: static
-          #   continueOnError: true
+          - target: linux-musl-x86_64-static
+            runner: ubuntu-24.04
+            dockerImage: shuwariafrica/alpine-jdk:25
+            link: static
+          - target: linux-musl-aarch64-static
+            runner: ubuntu-24.04-arm
+            dockerImage: shuwariafrica/alpine-jdk:25
+            link: static
     runs-on: ${{ matrix.runner }}
-    continue-on-error: ${{ matrix.continueOnError == true }}
     timeout-minutes: 45
     env:
       DOCKER_IMAGE: ${{ matrix.dockerImage }}
@@ -166,7 +161,7 @@ jobs:
       - name: Verify vendored native linkage
         # A mis-rebind onto stock OpenSSL fails at link, so a linked binary already proves the shim
         # resolved against aws-lc; this asserts the dialect-only symbols (and libargon2) as defence in
-        # depth. Link-time, so it runs even when the musl-static runtime SIGSEGVs (SN #4934).
+        # depth. It reads the linked binary, so it runs even when the tests fail.
         if: always() && steps.tests.conclusion != 'skipped'
         shell: bash
         run: |
@@ -200,9 +195,7 @@ jobs:
         run: ./project/scripts/run-sbt.sh "kufuli-native/package"
 
       - name: Verify static linkage
-        # The link-time artefact is produced regardless of runtime behaviour, so this assertion
-        # runs even when Tests has failed (musl static SIGSEGV pending SN PR #4934). The static
-        # link contract is independent of test execution success.
+        # The static link contract holds whatever the tests do, so it is asserted even when they fail.
         if: always() && matrix.link == 'static' && steps.tests.conclusion != 'skipped'
         shell: bash
         # Inside the alpine image so `file` and `ldd` are the musl variants and report correctly

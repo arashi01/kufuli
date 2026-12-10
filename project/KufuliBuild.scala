@@ -78,18 +78,25 @@ object KufuliBuild extends AutoPlugin:
 
   // (label, source body, expected diagnostic fragment - empty means it must compile cleanly)
   private def escapes = List(
-    ("shared-secret view returned", "def f(z: SharedSecret): UEff[Slice] = z.use(v => v)", "outlives its scope"),
-    ("shared-secret view in a container", "def f(z: SharedSecret): UEff[List[Slice]] = z.use(v => List(v))", "outlives its scope"),
-    ("re-sliced shared-secret view returned", "def f(z: SharedSecret): UEff[Slice] = z.use(v => v.take(2))", "outlives its scope"),
-    ("prk view returned", "def f(p: PRK): UEff[Slice] = p.use(v => v)", "outlives its scope"),
-    ("effect borrow returning the view", "def f(z: SharedSecret): UEff[Slice] = z.useEff(v => Eff.succeed(v))", "is boxed but"),
-    ("effect borrow returning the view through IO", "def f(z: SharedSecret): UEff[Slice] = z.useEff(v => IO.pure(v))", "outlives its scope"),
+    ("shared-secret view returned", "def f(z: SharedSecret): UEff[Slice[Read]] = z.use(v => v)", "outlives its scope"),
+    ("shared-secret view in a container", "def f(z: SharedSecret): UEff[List[Slice[Read]]] = z.use(v => List(v))", "outlives its scope"),
+    ("re-sliced shared-secret view returned", "def f(z: SharedSecret): UEff[Slice[Read]] = z.use(v => v.take(2))", "outlives its scope"),
+    ("prk view returned", "def f(p: PRK): UEff[Slice[Read]] = p.use(v => v)", "outlives its scope"),
+    ("effect borrow returning the view",
+     "def f(z: SharedSecret): UEff[Slice[Read]] = z.useEff(v => Eff.succeed(v))",
+     "Capability `v` outlives its scope"
+    ),
+    ("effect borrow returning the view through IO",
+     "def f(z: SharedSecret): UEff[Slice[Read]] = z.useEff(v => IO.pure(v))",
+     "outlives its scope"
+    ),
     ("POSITIVE: a copy outlives the borrow", "def f(z: SharedSecret): UEff[List[Byte]] = z.use(v => v.toArray.toList)", "")
   )
 
   private def escapeSource(body: String) =
     s"""package kufuli.escape
        |import scala.language.experimental.captureChecking
+       |import boilerplate.Read
        |import boilerplate.Slice
        |import boilerplate.effect.Eff
        |import boilerplate.effect.UEff

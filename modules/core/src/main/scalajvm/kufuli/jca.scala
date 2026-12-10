@@ -57,7 +57,9 @@ import javax.crypto.spec.SecretKeySpec
 
 import scala.annotation.tailrec
 
+import boilerplate.Read
 import boilerplate.Slice
+import boilerplate.Write
 import boilerplate.effect.Eff
 import boilerplate.effect.UEff
 import cats.effect.IO
@@ -79,7 +81,7 @@ private[kufuli] object jca:
 
   // JCA key and spec constructors clone the array they are handed, so the copy taken out of a
   // carrier is ours to erase; what the provider retains beyond that is the documented JVM boundary.
-  private def wiping[A](secret: Slice)(f: Array[Byte] => A): A =
+  private def wiping[A](secret: Slice[Read])(f: Array[Byte] => A): A =
     val bytes = secret.toArray
     try f(bytes)
     finally Slice.of(bytes).wipe()
@@ -154,8 +156,8 @@ private[kufuli] object jca:
 
   private val rng = new SecureRandom()
   private[kufuli] val random: Random = new Random:
-    private[kufuli] def bytes(n: Int): UEff[Slice] = op { val b = new Array[Byte](n); rng.nextBytes(b); Slice.of(b) }
-    private[kufuli] def fill(dst: Slice): UEff[Unit] = op {
+    private[kufuli] def bytes(n: Int): UEff[Slice[Write]] = op { val b = new Array[Byte](n); rng.nextBytes(b); Slice.of(b) }
+    private[kufuli] def fill(dst: Slice[Write]): UEff[Unit] = op {
       val b = new Array[Byte](dst.length)
       rng.nextBytes(b)
       val _ = Slice.of(b).copyInto(dst)
@@ -168,7 +170,7 @@ private[kufuli] object jca:
     new AEAD[A]:
       private def params(nonce: Array[Byte]) =
         if gcm then new GCMParameterSpec(spec.tagLength * 8, nonce) else new IvParameterSpec(nonce)
-      private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice, plaintext: Slice): UEff[Slice] = op {
+      private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], plaintext: Slice[Read]): UEff[Slice[Write]] = op {
         key.material { k =>
           val c = JCipher.getInstance(cipherName)
           c.init(JCipher.ENCRYPT_MODE, wiping(k)(new SecretKeySpec(_, keyAlg)), params(nonce.repr))
@@ -176,7 +178,11 @@ private[kufuli] object jca:
           Slice.of(c.doFinal(plaintext.toArray))
         }
       }
-      private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice, ciphertext: Slice): Eff[AuthFailed, Slice] = opE {
+      private[kufuli] def open(
+        key: SecretKey[A],
+        nonce: Nonce[A],
+        aad: Slice[Read],
+        ciphertext: Slice[Read]): Eff[AuthFailed, Slice[Write]] = opE {
         key.material { k =>
           val c = JCipher.getInstance(cipherName)
           c.init(JCipher.DECRYPT_MODE, wiping(k)(new SecretKeySpec(_, keyAlg)), params(nonce.repr))
@@ -191,7 +197,7 @@ private[kufuli] object jca:
   private def aeadCbcHs[A <: AeadAlgorithm](spec: AeadSpec[A], mac: String): AEAD[A] = new AEAD[A]:
     // Both halves are windows onto the one key copy `wiping` erases, so neither becomes a copy of
     // its own.
-    private def macTag(kb: Array[Byte], half: Int, iv: Array[Byte], aad: Slice, ct: Array[Byte]): Array[Byte] =
+    private def macTag(kb: Array[Byte], half: Int, iv: Array[Byte], aad: Slice[Read], ct: Array[Byte]): Array[Byte] =
       val al = new Array[Byte](8)
       Slice.of(al).writeBE[Long](0, aad.length.toLong * 8)
       hmac(mac, kb, 0, half, aad.toArray ++ iv ++ ct ++ al).take(spec.tagLength)
@@ -199,7 +205,7 @@ private[kufuli] object jca:
       val c = JCipher.getInstance("AES/CBC/PKCS5Padding")
       c.init(mode, new SecretKeySpec(kb, half, half, "AES"), new IvParameterSpec(iv))
       c
-    private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice, plaintext: Slice): UEff[Slice] = op {
+    private[kufuli] def seal(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], plaintext: Slice[Read]): UEff[Slice[Write]] = op {
       key.material { k =>
         wiping(k) { kb =>
           val half = kb.length / 2
@@ -209,24 +215,25 @@ private[kufuli] object jca:
         }
       }
     }
-    private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice, ciphertext: Slice): Eff[AuthFailed, Slice] = opE {
-      key.material { k =>
-        wiping(k) { kb =>
-          val half = kb.length / 2
-          val iv = nonce.repr
-          val whole = ciphertext.toArray
-          if whole.length < spec.tagLength then Left(AuthFailed)
-          else
-            val ct = whole.take(whole.length - spec.tagLength)
-            val tag = whole.drop(whole.length - spec.tagLength)
-            if !Slice.of(macTag(kb, half, iv, aad, ct)).constantTimeEquals(Slice.of(tag)) then Left(AuthFailed)
+    private[kufuli] def open(key: SecretKey[A], nonce: Nonce[A], aad: Slice[Read], ciphertext: Slice[Read]): Eff[AuthFailed, Slice[Write]] =
+      opE {
+        key.material { k =>
+          wiping(k) { kb =>
+            val half = kb.length / 2
+            val iv = nonce.repr
+            val whole = ciphertext.toArray
+            if whole.length < spec.tagLength then Left(AuthFailed)
             else
-              // Both failures are data, and this channel is typed.
-              try Right(Slice.of(cipher(JCipher.DECRYPT_MODE, kb, half, iv).doFinal(ct)))
-              catch case _: javax.crypto.BadPaddingException | _: javax.crypto.IllegalBlockSizeException => Left(AuthFailed)
+              val ct = whole.take(whole.length - spec.tagLength)
+              val tag = whole.drop(whole.length - spec.tagLength)
+              if !Slice.of(macTag(kb, half, iv, aad, ct)).constantTimeEquals(Slice.of(tag)) then Left(AuthFailed)
+              else
+                // Both failures are data, and this channel is typed.
+                try Right(Slice.of(cipher(JCipher.DECRYPT_MODE, kb, half, iv).doFinal(ct)))
+                catch case _: javax.crypto.BadPaddingException | _: javax.crypto.IllegalBlockSizeException => Left(AuthFailed)
+          }
         }
       }
-    }
 
   private def aeadGcm[A <: AeadAlgorithm](spec: AeadSpec[A]): AEAD[A] = aeadAead(spec, "AES/GCM/NoPadding", "AES", gcm = true)
   private def aeadChaCha(spec: AeadSpec[ChaCha20Poly1305]): AEAD[ChaCha20Poly1305] =
@@ -242,16 +249,16 @@ private[kufuli] object jca:
     // immediately preceding, which turns the single misuse this whole tier exists to prevent into
     // a loud failure instead of a silent one.
     private val engine = JCipher.getInstance(cipherName)
-    private def params(nonce: Slice) =
+    private def params(nonce: Slice[Read]) =
       if gcm then new GCMParameterSpec(spec.tagLength * 8, nonce.unsafeArray, nonce.unsafeOffset, nonce.length)
       else new IvParameterSpec(nonce.unsafeArray, nonce.unsafeOffset, nonce.length)
-    private def prepare(mode: Int, aad: Slice, nonce: Slice): Unit =
+    private def prepare(mode: Int, aad: Slice[Read], nonce: Slice[Read]): Unit =
       engine.init(mode, jk, params(nonce))
       if aad.length > 0 then engine.updateAAD(aad.unsafeArray, aad.unsafeOffset, aad.length)
-    private[kufuli] def encrypt(dst: Slice, src: Slice, aad: Slice, nonce: Slice): Int =
+    private[kufuli] def encrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Int =
       prepare(JCipher.ENCRYPT_MODE, aad, nonce)
       engine.doFinal(src.unsafeArray, src.unsafeOffset, src.length, dst.unsafeArray, dst.unsafeOffset)
-    private[kufuli] def decrypt(dst: Slice, src: Slice, aad: Slice, nonce: Slice): Either[AuthFailed, Int] =
+    private[kufuli] def decrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Either[AuthFailed, Int] =
       prepare(JCipher.DECRYPT_MODE, aad, nonce)
       try Right(engine.doFinal(src.unsafeArray, src.unsafeOffset, src.length, dst.unsafeArray, dst.unsafeOffset))
       catch
@@ -288,7 +295,7 @@ private[kufuli] object jca:
     cipheringOf(spec, "ChaCha20-Poly1305", "ChaCha20", gcm = false)
 
   private def macOf[H <: MacAlgorithm](name: String): MAC[H] = new MAC[H]:
-    private[kufuli] def sign(key: SecretKey[H], data: Slice): UEff[Signature[H]] =
+    private[kufuli] def sign(key: SecretKey[H], data: Slice[Read]): UEff[Signature[H]] =
       op(Signature.unsafe[H](key.material(k => wiping(k)(kb => hmac(name, kb, data.toArray)))))
 
   private def pssParams(hash: Sha2): java.security.spec.PSSParameterSpec =
@@ -307,7 +314,7 @@ private[kufuli] object jca:
     case _: Sha512.type => "SHA512withECDSA"
 
   private def edSigner: Signing[Ed25519] = new Signing[Ed25519]:
-    private[kufuli] def sign(key: PrivateKey[Ed25519], data: Slice, scheme: Scheme[Ed25519]): UEff[Signature[Ed25519]] = op {
+    private[kufuli] def sign(key: PrivateKey[Ed25519], data: Slice[Read], scheme: Scheme[Ed25519]): UEff[Signature[Ed25519]] = op {
       key.material { s =>
         val sg = JSignature.getInstance("Ed25519")
         sg.initSign(wiping(s)(parsePriv("Ed25519", _)))
@@ -318,7 +325,7 @@ private[kufuli] object jca:
   private def edVerifier: Verifying[Ed25519] = new Verifying[Ed25519]:
     private[kufuli] def verify(
       key: PublicKey[Ed25519],
-      data: Slice,
+      data: Slice[Read],
       sig: Signature[Ed25519],
       scheme: Scheme[Ed25519]): Eff[SignatureRejected, Unit] =
       opE {
@@ -329,7 +336,7 @@ private[kufuli] object jca:
       }
 
   private def ecSigner[C <: EcCurve](fieldLength: Int): Signing[C] = new Signing[C]:
-    private[kufuli] def sign(key: PrivateKey[C], data: Slice, scheme: Scheme[C]): UEff[Signature[C]] = op {
+    private[kufuli] def sign(key: PrivateKey[C], data: Slice[Read], scheme: Scheme[C]): UEff[Signature[C]] = op {
       val h = scheme.runtimeChecked match
         case ECDSA(hash) => hash
       key.material { s =>
@@ -340,17 +347,18 @@ private[kufuli] object jca:
       }
     }
   private def ecVerifier[C <: EcCurve]: Verifying[C] = new Verifying[C]:
-    private[kufuli] def verify(key: PublicKey[C], data: Slice, sig: Signature[C], scheme: Scheme[C]): Eff[SignatureRejected, Unit] = opE {
-      val h = scheme.runtimeChecked match
-        case ECDSA(hash) => hash
-      val sg = JSignature.getInstance(ecdsaName(h))
-      sg.initVerify(parsePub("EC", keyBytes(key.repr)))
-      sg.update(data.toArray)
-      if sg.verify(Signature.ecdsaRawToDer(sig.repr)) then Right(()) else Left(SignatureRejected)
-    }
+    private[kufuli] def verify(key: PublicKey[C], data: Slice[Read], sig: Signature[C], scheme: Scheme[C]): Eff[SignatureRejected, Unit] =
+      opE {
+        val h = scheme.runtimeChecked match
+          case ECDSA(hash) => hash
+        val sg = JSignature.getInstance(ecdsaName(h))
+        sg.initVerify(parsePub("EC", keyBytes(key.repr)))
+        sg.update(data.toArray)
+        if sg.verify(Signature.ecdsaRawToDer(sig.repr)) then Right(()) else Left(SignatureRejected)
+      }
 
   private def rsaSigner: Signing[RSA] = new Signing[RSA]:
-    private[kufuli] def sign(key: PrivateKey[RSA], data: Slice, scheme: Scheme[RSA]): UEff[Signature[RSA]] = op {
+    private[kufuli] def sign(key: PrivateKey[RSA], data: Slice[Read], scheme: Scheme[RSA]): UEff[Signature[RSA]] = op {
       key.material { s =>
         val priv = wiping(s)(parsePriv("RSA", _))
         val sg = scheme.runtimeChecked match
@@ -362,7 +370,11 @@ private[kufuli] object jca:
       }
     }
   private def rsaVerifier: Verifying[RSA] = new Verifying[RSA]:
-    private[kufuli] def verify(key: PublicKey[RSA], data: Slice, sig: Signature[RSA], scheme: Scheme[RSA]): Eff[SignatureRejected, Unit] =
+    private[kufuli] def verify(
+      key: PublicKey[RSA],
+      data: Slice[Read],
+      sig: Signature[RSA],
+      scheme: Scheme[RSA]): Eff[SignatureRejected, Unit] =
       opE {
         val pub = parsePub("RSA", keyBytes(key.repr))
         val sg = scheme.runtimeChecked match
@@ -407,14 +419,14 @@ private[kufuli] object jca:
     }
 
   private def wrapAes[W <: WrapAlgorithm](cipherName: String): Wrap[W] = new Wrap[W]:
-    private[kufuli] def wrap(kek: SecretKey[W], target: Slice): UEff[Slice] = op {
+    private[kufuli] def wrap(kek: SecretKey[W], target: Slice[Read]): UEff[Slice[Write]] = op {
       kek.material { k =>
         val c = JCipher.getInstance(cipherName)
         c.init(JCipher.WRAP_MODE, wiping(k)(new SecretKeySpec(_, "AES")))
         Slice.of(c.wrap(wiping(target)(new SecretKeySpec(_, "AES"))))
       }
     }
-    private[kufuli] def unwrap(kek: SecretKey[W], wrapped: Slice): Eff[UnwrapFailed, Slice] = opE {
+    private[kufuli] def unwrap(kek: SecretKey[W], wrapped: Slice[Read]): Eff[UnwrapFailed, Slice[Write]] = opE {
       kek.material { k =>
         val c = JCipher.getInstance(cipherName)
         c.init(JCipher.UNWRAP_MODE, wiping(k)(new SecretKeySpec(_, "AES")))
@@ -424,12 +436,12 @@ private[kufuli] object jca:
     }
 
   private[kufuli] val kdf: KDF = new KDF:
-    private[kufuli] def extract(hash: Sha2, salt: Slice, ikm: Slice): UEff[PRK] = op {
+    private[kufuli] def extract(hash: Sha2, salt: Slice[Read], ikm: Slice[Read]): UEff[PRK] = op {
       val name = hmacName(hash)
       val key = if salt.length == 0 then new Array[Byte](hash.length) else salt.toArray
       wiping(ikm)(bytes => PRK.unsafe(hmac(name, key, bytes)))
     }
-    private[kufuli] def expand(hash: Sha2, prk: PRK, info: Slice, length: Int): UEff[Slice] = op {
+    private[kufuli] def expand(hash: Sha2, prk: PRK, info: Slice[Read], length: Int): UEff[Slice[Write]] = op {
       prk.read { p =>
         wiping(p) { key =>
           val name = hmacName(hash)
@@ -458,52 +470,53 @@ private[kufuli] object jca:
         }
       }
     }
-    private[kufuli] def pbkdf2(hash: Sha2, password: Slice, salt: Slice, iterations: Int, length: Int): UEff[Slice] = blockingOp {
-      val name = hmacName(hash)
-      wiping(password) { pw =>
-        val hlen = hash.length
-        val blocks = (length + hlen - 1) / hlen
-        val out = new Array[Byte](blocks * hlen)
-        val saltBytes = salt.toArray
-        // Each U is derived key material in its own right, so it is erased once the next one is
-        // folded in - in `finally`, so a failing primitive cannot abandon it - and the block
-        // accumulator and output are erased on every exit path.
-        @tailrec def accumulate(t: Array[Byte], u: Array[Byte], it: Int): Array[Byte] =
-          if it >= iterations then
-            Slice.of(u).wipe()
-            t
-          else
-            val next =
-              try hmac(name, pw, u)
-              finally Slice.of(u).wipe()
-            @tailrec def xor(j: Int): Unit = if j < hlen then
-              t(j) = (t(j) ^ next(j)).toByte; xor(j + 1)
-            xor(0)
-            accumulate(t, next, it + 1)
-        @tailrec def block(b: Int): Unit =
-          if b <= blocks then
-            val intB = Array[Byte]((b >>> 24).toByte, (b >>> 16).toByte, (b >>> 8).toByte, b.toByte)
-            val u1 = hmac(name, pw, saltBytes ++ intB)
-            val t = u1.clone
-            try
-              val _ = accumulate(t, u1, 1)
-              Array.copy(t, 0, out, (b - 1) * hlen, hlen)
-            finally Slice.of(t).wipe()
-            block(b + 1)
-        try
-          block(1)
-          Slice.of(out.take(length))
-        finally Slice.of(out).wipe()
+    private[kufuli] def pbkdf2(hash: Sha2, password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int): UEff[Slice[Write]] =
+      blockingOp {
+        val name = hmacName(hash)
+        wiping(password) { pw =>
+          val hlen = hash.length
+          val blocks = (length + hlen - 1) / hlen
+          val out = new Array[Byte](blocks * hlen)
+          val saltBytes = salt.toArray
+          // Each U is derived key material in its own right, so it is erased once the next one is
+          // folded in - in `finally`, so a failing primitive cannot abandon it - and the block
+          // accumulator and output are erased on every exit path.
+          @tailrec def accumulate(t: Array[Byte], u: Array[Byte], it: Int): Array[Byte] =
+            if it >= iterations then
+              Slice.of(u).wipe()
+              t
+            else
+              val next =
+                try hmac(name, pw, u)
+                finally Slice.of(u).wipe()
+              @tailrec def xor(j: Int): Unit = if j < hlen then
+                t(j) = (t(j) ^ next(j)).toByte; xor(j + 1)
+              xor(0)
+              accumulate(t, next, it + 1)
+          @tailrec def block(b: Int): Unit =
+            if b <= blocks then
+              val intB = Array[Byte]((b >>> 24).toByte, (b >>> 16).toByte, (b >>> 8).toByte, b.toByte)
+              val u1 = hmac(name, pw, saltBytes ++ intB)
+              val t = u1.clone
+              try
+                val _ = accumulate(t, u1, 1)
+                Array.copy(t, 0, out, (b - 1) * hlen, hlen)
+              finally Slice.of(t).wipe()
+              block(b + 1)
+          try
+            block(1)
+            Slice.of(out.take(length))
+          finally Slice.of(out).wipe()
+        }
       }
-    }
 
   private def hashOf[D <: HashAlgorithm](name: String): Hash[D] = new Hash[D]:
-    private[kufuli] def digest(data: Slice): UEff[Digest] = op(Digest.unsafe(MessageDigest.getInstance(name).digest(data.toArray)))
+    private[kufuli] def digest(data: Slice[Read]): UEff[Digest] = op(Digest.unsafe(MessageDigest.getInstance(name).digest(data.toArray)))
   private def hashingOf[D <: HashAlgorithm](name: String): Hashing[D] = new Hashing[D]:
     private[kufuli] def hasher: Resource[IO, Hasher] = Resource.eval(IO {
       new Hasher:
         private val md = MessageDigest.getInstance(name)
-        def update(data: Slice): Unit = md.update(data.toArray)
+        def update(data: Slice[Read]): Unit = md.update(data.toArray)
         def digest: Digest = demand(md.clone() match
           case snapshot: MessageDigest => Right(Digest.unsafe(snapshot.digest()))
           case _                       => Left(()))
@@ -516,12 +529,12 @@ private[kufuli] object jca:
       case _: Sha512.type => ("SHA-512", MGF1ParameterSpec.SHA512)
     new OAEPParameterSpec(h, "MGF1", mgf, PSource.PSpecified.DEFAULT)
   private[kufuli] val oaep: OAEP = new OAEP:
-    private[kufuli] def encrypt(key: PublicKey[RSA], plaintext: Slice, scheme: RsaOaep): UEff[Slice] = op {
+    private[kufuli] def encrypt(key: PublicKey[RSA], plaintext: Slice[Read], scheme: RsaOaep): UEff[Slice[Write]] = op {
       val c = JCipher.getInstance("RSA/ECB/OAEPPadding")
       c.init(JCipher.ENCRYPT_MODE, parsePub("RSA", keyBytes(key.repr)), oaepSpec(scheme.hash))
       Slice.of(c.doFinal(plaintext.toArray))
     }
-    private[kufuli] def decrypt(key: PrivateKey[RSA], ciphertext: Slice, scheme: RsaOaep): Eff[AuthFailed, Slice] = opE {
+    private[kufuli] def decrypt(key: PrivateKey[RSA], ciphertext: Slice[Read], scheme: RsaOaep): Eff[AuthFailed, Slice[Write]] = opE {
       key.material { s =>
         val c = JCipher.getInstance("RSA/ECB/OAEPPadding")
         c.init(JCipher.DECRYPT_MODE, wiping(s)(parsePriv("RSA", _)), oaepSpec(scheme.hash))
@@ -535,11 +548,11 @@ private[kufuli] object jca:
       val kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
       KeyPair(PublicKey.unsafe(keyRepr(kp.getPublic.getEncoded)), PrivateKey.unsafe(kp.getPrivate.getEncoded))
     }
-    private[kufuli] def fromRaw(bytes: Slice): Eff[Refused, PublicKey[Ed25519]] =
+    private[kufuli] def fromRaw(bytes: Slice[Read]): Eff[Refused, PublicKey[Ed25519]] =
       opE(storePub[Ed25519]("Ed25519", DER.Alg.Ed, DER.edSpkiPrefix ++ bytes.toArray))
-    private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[Ed25519]] =
+    private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[Ed25519]] =
       opE(storePub[Ed25519]("Ed25519", DER.Alg.Ed, der.toArray))
-    private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[Ed25519]] =
+    private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[Ed25519]] =
       opE(storePriv[Ed25519]("Ed25519", DER.Alg.Ed, der.toArray))
     private[kufuli] def raw(key: PublicKey[Ed25519]): Eff[KeyNotExportable, IArray[Byte]] =
       op(publicPoint(key.repr, 32))
@@ -552,11 +565,11 @@ private[kufuli] object jca:
       val kp = KeyPairGenerator.getInstance("X25519").generateKeyPair()
       KeyPair(PublicKey.unsafe(keyRepr(kp.getPublic.getEncoded)), PrivateKey.unsafe(kp.getPrivate.getEncoded))
     }
-    private[kufuli] def fromRaw(bytes: Slice): Eff[Refused, PublicKey[X25519]] =
+    private[kufuli] def fromRaw(bytes: Slice[Read]): Eff[Refused, PublicKey[X25519]] =
       opE(storePub[X25519]("X25519", DER.Alg.X, DER.xSpkiPrefix ++ bytes.toArray))
-    private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[X25519]] =
+    private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[X25519]] =
       opE(storePub[X25519]("X25519", DER.Alg.X, der.toArray))
-    private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[X25519]] =
+    private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[X25519]] =
       opE(storePriv[X25519]("X25519", DER.Alg.X, der.toArray))
     private[kufuli] def raw(key: PublicKey[X25519]): Eff[KeyNotExportable, IArray[Byte]] =
       op(publicPoint(key.repr, 32))
@@ -572,11 +585,11 @@ private[kufuli] object jca:
       val kp = kpg.generateKeyPair()
       KeyPair(PublicKey.unsafe(keyRepr(kp.getPublic.getEncoded)), PrivateKey.unsafe(kp.getPrivate.getEncoded))
     }
-    private[kufuli] def fromSec1(point: Slice): Eff[Refused, PublicKey[C]] =
+    private[kufuli] def fromSec1(point: Slice[Read]): Eff[Refused, PublicKey[C]] =
       opE(storeEcPub[C](curve, prefix ++ point.toArray))
-    private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[C]] =
+    private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[C]] =
       opE(storeEcPub[C](curve, der.toArray))
-    private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[C]] =
+    private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[C]] =
       opE(storePriv[C]("EC", curve, der.toArray))
     private[kufuli] def sec1(key: PublicKey[C]): Eff[KeyNotExportable, IArray[Byte]] =
       op(publicPoint(key.repr, pointLength))
@@ -591,7 +604,7 @@ private[kufuli] object jca:
       val kp = kpg.generateKeyPair()
       KeyPair(PublicKey.unsafe(keyRepr(kp.getPublic.getEncoded)), PrivateKey.unsafe(kp.getPrivate.getEncoded))
     }
-    private[kufuli] def fromComponents(modulus: Slice, exponent: Slice): Eff[Refused, PublicKey[RSA]] = opE {
+    private[kufuli] def fromComponents(modulus: Slice[Read], exponent: Slice[Read]): Eff[Refused, PublicKey[RSA]] = opE {
       refusing {
         val n = new BigInteger(1, modulus.toArray)
         val e = new BigInteger(1, exponent.toArray)
@@ -599,9 +612,9 @@ private[kufuli] object jca:
         PublicKey.unsafe[RSA](keyRepr(jk.getEncoded))
       }
     }
-    private[kufuli] def fromSpki(der: Slice): Eff[Refused, PublicKey[RSA]] =
+    private[kufuli] def fromSpki(der: Slice[Read]): Eff[Refused, PublicKey[RSA]] =
       opE(storePub[RSA]("RSA", DER.Alg.Rsa, der.toArray))
-    private[kufuli] def fromPkcs8(der: Slice): Eff[Refused, PrivateKey[RSA]] =
+    private[kufuli] def fromPkcs8(der: Slice[Read]): Eff[Refused, PrivateKey[RSA]] =
       opE(storePriv[RSA]("RSA", DER.Alg.Rsa, der.toArray))
     private[kufuli] def components(key: PublicKey[RSA]): Eff[KeyNotExportable, RSA.Components] = op {
       // The non-RSA arm is unreachable with a conformant provider, and a JWK built from an export
@@ -630,7 +643,7 @@ private[kufuli] object jca:
       val kp = KeyPairGenerator.getInstance(param).generateKeyPair()
       KeyPair(PublicKey.unsafe(keyRepr(kp.getPublic.getEncoded)), PrivateKey.unsafe(kp.getPrivate.getEncoded))
     }
-    private[kufuli] def fromRaw(bytes: Slice): Eff[Refused, PublicKey[K]] = opE {
+    private[kufuli] def fromRaw(bytes: Slice[Read]): Eff[Refused, PublicKey[K]] = opE {
       val spki = mlkemSpki(spec, bytes.toArray)
       // The KeyFactory accepts any well-formed encoding; FIPS 203 section 7.2's coefficient check
       // runs when an encapsulator is constructed, so one is constructed here and discarded - the
@@ -641,7 +654,7 @@ private[kufuli] object jca:
       }
     }
     private[kufuli] def raw(key: PublicKey[K]): Eff[KeyNotExportable, IArray[Byte]] = op(IArray.from(mlkemRaw(keyBytes(key.repr))))
-    private[kufuli] def fromSeed(seed: Slice): Eff[InvalidKey, KeyPair[PublicKey[K], PrivateKey[K]]] = opE {
+    private[kufuli] def fromSeed(seed: Slice[Read]): Eff[InvalidKey, KeyPair[PublicKey[K], PrivateKey[K]]] = opE {
       if seed.length != 64 then Left(InvalidKey.WrongLength(64, seed.length))
       else
         refusing {

@@ -22,6 +22,7 @@ package kufuli.x509
 
 import scala.annotation.tailrec
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.ValueCodec
 
@@ -53,7 +54,7 @@ object IpAddress:
   given valueCodec: ValueCodec.Aux[IpAddress, Malformed] = ValueCodec(parse, render)
 
   /** Wraps the 4 or 16 address octets an iPAddress SAN or a TLS peer address supplies. */
-  def of(bytes: Slice): Either[Malformed, IpAddress] =
+  def of(bytes: Slice[Read]): Either[Malformed, IpAddress] =
     if bytes.length == 4 then Right(IpBits(0L, bigEndian(bytes, 0, 4), v6 = false))
     else if bytes.length == 16 then Right(IpBits(bigEndian(bytes, 0, 8), bigEndian(bytes, 8, 8), v6 = true))
     else Left(Malformed)
@@ -91,7 +92,7 @@ object IpAddress:
       if bestLen >= 2 then gs.take(best).map(hex).mkString(":") + "::" + gs.drop(best + bestLen).map(hex).mkString(":")
       else gs.map(hex).mkString(":")
 
-  private def bigEndian(s: Slice, off: Int, n: Int): Long =
+  private def bigEndian(s: Slice[Read], off: Int, n: Int): Long =
     (0 until n).foldLeft(0L)((acc, i) => (acc << 8) | (s(off + i) & 0xffL))
 
   // RFC 3986's dec-octet: a leading zero is rejected rather than read as decimal, because the

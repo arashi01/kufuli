@@ -20,6 +20,7 @@
  */
 package kufuli.tests
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.*
 import cats.effect.IO
@@ -44,7 +45,7 @@ class E2ESuite extends munit.CatsEffectSuite:
     val dst = Slice.of(new Array[Byte](wire.length))
     cipher.decrypt(dst, Slice.of(wire), Slice.empty, nonce).toOption.map(n => dst.take(n).toArray)
 
-  private def derive(secret: Slice, label: String): IO[SecretKey[AesGcm256]] =
+  private def derive(secret: Slice[Read], label: String): IO[SecretKey[AesGcm256]] =
     HKDF.expandLabelKey(Sha256, PRK.unsafe(secret.toArray), label, Slice.empty, AesGcm256).absolve
 
   test("TLS/QUIC-shaped E2E: hybrid agree -> extract -> expandLabel -> records both ways -> HP mask -> key update") {

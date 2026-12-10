@@ -60,7 +60,7 @@ private[kufuli] def secretCopy(bytes: Array[Byte]): SecretRepr =
   boilerplate.Secret.fill(bytes.length) { dst =>
     val _ = boilerplate.Slice.of(bytes).copyInto(dst)
   }
-private[kufuli] def secretRead[B](r: SecretRepr)(f: boilerplate.Slice => B): B = r match
+private[kufuli] def secretRead[B](r: SecretRepr)(f: boilerplate.Slice[boilerplate.Read] => B): B = r match
   case s: boilerplate.Secret => boilerplate.Secret.use(s)(f)
   case h: SecretHandle       =>
     val _ = h.handle // liveness first, so a destroyed handle reports destruction rather than absence
@@ -69,7 +69,7 @@ private[kufuli] def secretRead[B](r: SecretRepr)(f: boilerplate.Slice => B): B =
 // a continuation that merely builds an effect would otherwise hand the view on to a runtime the
 // guard has already released. The handle arm has no byte view here either.
 private[kufuli] def secretReadEff[E <: Throwable, B](r: SecretRepr)(
-  f: boilerplate.Slice => boilerplate.effect.Eff[E, B]
+  f: boilerplate.Slice[boilerplate.Read] => boilerplate.effect.Eff[E, B]
 ): boilerplate.effect.Eff[E, B] = r match
   case s: boilerplate.Secret => boilerplate.effect.useEff(s)(f)
   case h: SecretHandle       =>
@@ -91,7 +91,7 @@ private[kufuli] def secretExportable(r: SecretRepr): Boolean = r match
   case _: SecretHandle       => false
 
 // The BACKEND door: an operation on a handle routes the handle; the shared byte view keeps raising.
-private[kufuli] def secretMaterial[B](r: SecretRepr)(f: boilerplate.Slice => B): B = r match
+private[kufuli] def secretMaterial[B](r: SecretRepr)(f: boilerplate.Slice[boilerplate.Read] => B): B = r match
   case s: boilerplate.Secret => boilerplate.Secret.use(s)(f)
   case h: SecretHandle       => f(boilerplate.Slice.of(h.material))
 
