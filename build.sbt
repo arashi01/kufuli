@@ -22,13 +22,16 @@ initialize := {
 
 formattingSettings
 
+KufuliBuild.fixtureSettings
+
 def scala3 = "3.9.0"
-val boilerplate: ModuleID = "africa.shuwari" %% "boilerplate" % "0.11.0"
-val boilerplateEffect: ModuleID = "africa.shuwari" %% "boilerplate-effect" % "0.11.0"
-val jsoniter: ModuleID = "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-core" % "2.40.1"
-val bouncycastle: ModuleID = "org.bouncycastle" % "bcprov-jdk18on" % "1.85.2"
-val munit: ModuleID = "org.scalameta" %% "munit" % "1.3.5"
-val `munit-cats-effect`: ModuleID = "org.typelevel" %% "munit-cats-effect" % "2.2.0"
+val boilerplate: ModuleID = "africa.shuwari" %% "boilerplate" % "0.16.0"
+val boilerplateEffect: ModuleID = "africa.shuwari" %% "boilerplate-effect" % "0.16.0"
+val boilerplateTestkit: ModuleID = "africa.shuwari" %% "boilerplate-testkit" % "0.16.0"
+val jsoniter: ModuleID = "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-core" % "2.45.0"
+val bouncycastle: ModuleID = "org.bouncycastle" % "bcprov-jdk18on" % "1.87"
+val munit: ModuleID = "org.scalameta" %% "munit" % "1.3.6"
+val `munit-cats-effect`: ModuleID = "org.typelevel" %% "munit-cats-effect" % "2.2.1"
 
 def stubPublishGuard: List[Setting[?]] = List(publish / skip := true)
 
@@ -65,7 +68,8 @@ val `kufuli-jose` =
     .snxPlatform(
       Seq(scala3),
       Seq.empty[VirtualAxis],
-      (p: Project) => p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.native(scala3))
+      (p: Project) =>
+        p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.snxNative(scala3))
     )
 
 val `kufuli-password` =
@@ -93,7 +97,7 @@ val `kufuli-password` =
         p.settings(
           NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc ++
             NativePlatformPlugin.exportArgon2 ++ NativePlatformPlugin.provisionArgon2
-        ).dependsOn(kufuli.native(scala3))
+        ).dependsOn(kufuli.snxNative(scala3))
     )
 
 val `kufuli-x509` =
@@ -109,7 +113,8 @@ val `kufuli-x509` =
     .snxPlatform(
       Seq(scala3),
       Seq.empty[VirtualAxis],
-      (p: Project) => p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.native(scala3))
+      (p: Project) =>
+        p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.snxNative(scala3))
     )
 
 val `kufuli-tests` =
@@ -122,6 +127,7 @@ val `kufuli-tests` =
     .settings(
       libraryDependencies += munit % Test,
       libraryDependencies += `munit-cats-effect` % Test,
+      libraryDependencies += boilerplateTestkit % Test,
       libraryDependencies += jsoniter % Test,
       testFrameworks += new TestFramework("munit.Framework"),
       // sbt 2.x resolves `test` through testQuick, which skips suites whose prior run succeeded with
@@ -158,13 +164,13 @@ val `kufuli-tests` =
         p.enablePlugins(WycheproofPlugin)
           .settings(
             wycheproofSettings ++ corpusSettings ++ NativePlatformPlugin.testLinkSettings ++ NativePlatformPlugin.provisionAwsLc ++
-              NativePlatformPlugin.provisionArgon2 ++ testDir("kat")
+              NativePlatformPlugin.provisionArgon2 ++ testDir("kat") ++ testDir("misuse")
           )
           .dependsOn(
-            kufuli.native(scala3),
-            `kufuli-jose`.native(scala3),
-            `kufuli-x509`.native(scala3),
-            `kufuli-password`.native(scala3)
+            kufuli.snxNative(scala3),
+            `kufuli-jose`.snxNative(scala3),
+            `kufuli-x509`.snxNative(scala3),
+            `kufuli-password`.snxNative(scala3)
           )
     )
 
@@ -195,12 +201,13 @@ val `kufuli-native` =
   projectMatrix
     .in(file(".native"))
     .snxPlatform(Seq(scala3))
-    .defaultAxes(VirtualAxis.native, VirtualAxis.scalaABIVersion(scala3))
+    .defaultAxes(SNX.axis, VirtualAxis.scalaABIVersion(scala3))
     .settings(publish / skip := true)
     .aggregate(kufuli, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
 
 def jsSettings: List[Setting[?]] = List(
-  scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.ESModule) }
+  scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.ESModule) },
+  Test / scalaJSStage := (if (KufuliBuild.optimisation.value == KufuliBuild.Optimisation.Full) FullOptStage else FastOptStage)
 )
 
 def jsNodeSourceDirs: List[Setting[?]] = List(
@@ -220,17 +227,14 @@ def jsBrowserSettings(base: String): List[Setting[?]] = List(
   Test / unmanagedSourceDirectories := (Test / unmanagedSourceDirectories).value.distinct
 )
 
+// One test source set per capability grouping added to rows that implement the grouping. `kat` is the three rows with a
+// real provider; `misuse` is Native alone, which is the only backend carrying XChaCha20-Poly1305 and AES-256-GCM-SIV
 def testDir(name: String): List[Setting[?]] = List(
   Test / unmanagedSourceDirectories += (Test / sourceDirectory).value / name
 )
 
-// The vendored x509-limbo and NIST PKITS slices become string constants, because JS and Native have
-// no test resources to read at run time. Each vendored file is well under a class file's per-entry
-// constant-pool limit, so no chunking is involved.
-val corpusGenerate = taskKey[Seq[File]]("Embeds the vendored X.509 conformance corpora as Scala string constants.")
-
 def corpusSettings: List[Setting[?]] = List(
-  Test / corpusGenerate := Def.uncached {
+  Test / KufuliBuild.corpusGenerate := Def.uncached {
     val out = (Test / sourceManaged).value / "corpora"
     val root = (LocalRootProject / baseDirectory).value / "modules" / "tests" / "corpora"
 
@@ -263,15 +267,17 @@ def corpusSettings: List[Setting[?]] = List(
     if (!file.exists() || IO.read(file, IO.utf8) != rendered) IO.write(file, rendered, IO.utf8)
     Seq(file)
   },
-  Test / sourceGenerators += (Test / corpusGenerate).taskValue
+  Test / sourceGenerators += (Test / KufuliBuild.corpusGenerate).taskValue
 )
 
 def wycheproofSettings: List[Setting[?]] = List(
   wycheproofTargetPackage := "kufuli.tests.wycheproof",
   wycheproofVectorFiles := Seq(
     "aes_gcm_test.json",
+    "aes_gcm_siv_test.json",
     "aes_kwp_test.json",
     "chacha20_poly1305_test.json",
+    "xchacha20_poly1305_test.json",
     "ecdsa_secp256r1_sha256_p1363_test.json",
     "ed25519_test.json",
     "mlkem_768_test.json",
@@ -290,6 +296,7 @@ def baseCompilerOptions = List(
   "-deprecation",
   "-feature",
   "-explain",
+  "-Wall",
   "-Wvalue-discard",
   "-Wnonunit-statement",
   "-Wunused:all",
@@ -305,11 +312,27 @@ def compilerOptions = baseCompilerOptions ++ List(
   "-Werror"
 )
 
+// `-Wall` enables `-Wtostring-interpolated`, which fires on every interpolated non-String value -
+// the shape every assertion message in the suites is built from.
+def testCompilerOptions = compilerOptions.filterNot(_ == "-Wall")
+
+// Scala.js and Scala Native link from their own IR and Java library, so only a JVM row emits class files.
+def javaOutput: Def.Initialize[List[String]] = Def.setting {
+  if (virtualAxes.value.contains(VirtualAxis.jvm)) List("-java-output-version:25") else Nil
+}
+
 def compilerSettings = List(
-  Compile / compile / scalacOptions ++= compilerOptions,
-  Test / compile / scalacOptions ++= compilerOptions,
+  Compile / compile / scalacOptions ++= compilerOptions ++ javaOutput.value,
+  Test / compile / scalacOptions ++= testCompilerOptions ++ javaOutput.value,
   Compile / doc / scalacOptions := Nil,
   Test / doc / scalacOptions := Nil
+) ++ scalafixSourceSettings
+
+// scalafix's parser rejects the capture-checking `^` syntax outright, so the sources carrying it are
+// withheld by content; `.scalafmt.conf` withholds the same set by path.
+def scalafixSourceSettings = List(
+  Compile / scalafix / unmanagedSources := (Compile / unmanagedSources).value.filterNot(KufuliBuild.captureChecked),
+  Test / scalafix / unmanagedSources := (Test / unmanagedSources).value.filterNot(KufuliBuild.captureChecked)
 )
 
 def formattingSettings = List(
@@ -354,5 +377,14 @@ def publishSettings: List[Setting[?]] = List(
   )
 )
 
+// the release form of this gate is `KUFULI_RELEASE_GATE=true sbt suites`.
+addCommandAlias(
+  "suites",
+  "kufuli-tests/Test/testOnly *; kufuli-testsJS/Test/testOnly *; kufuli-testsNative/Test/testOnly *; kufuli-testsJS-browser/Test/testOnly *"
+)
+
 addCommandAlias("format", "scalafixAll; scalafmtAll; scalafmtSbt; headerCreateAll")
-addCommandAlias("check", "scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck; headerCheckAll")
+addCommandAlias(
+  "check",
+  "scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck; headerCheckAll; checkCaptureCheckedExclusions; checkCaptureEscapes"
+)

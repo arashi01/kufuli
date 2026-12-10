@@ -1,8 +1,5 @@
 import sbt.*
 
-import scala.sys.process.Process
-import scala.sys.process.ProcessLogger
-
 import snx.sbt.SNXImports.*
 
 /** kufuli's native provisioning recipes. sbt-snx is the mechanism (a pkg-config analogue); these
@@ -14,10 +11,10 @@ import snx.sbt.SNXImports.*
   *
   * Both libraries are pinned by full commit SHA; sbt-snx resolves any other ref at build time.
   */
-object KufuliNative {
+object KufuliNative:
 
-  /** The aws-lc commit kufuli is verified against - release v5.2.0. */
-  val awsLcCommit: String = "683ebde4bf3bcc016a9a710ad6b49c0c91b59161"
+  /** The aws-lc commit kufuli is verified against - release v5.16.0. */
+  val awsLcCommit: String = "aadfbaa4c5d9ca44715cba9848157354c56c21bb"
 
   private val awsLcRepository: String = "https://github.com/aws/aws-lc.git"
 
@@ -65,19 +62,17 @@ object KufuliNative {
       "crypto",
       Vendored
         .git(awsLcRepository, awsLcCommit)
-        .cmake(
-          Seq("crypto"),
-          {
-            // x86_64 assembles with NASM, which ignores CMAKE_MSVC_RUNTIME_LIBRARY. aarch64 assembles
-            // with the MSVC assembler, which rejects that setting and cannot be excluded from it
-            // (CMAKE_MSVC_RUNTIME_LIBRARY forbids a COMPILE_LANGUAGE generator expression - it is read
-            // during compiler-ABI detection), so build the aarch64 crypto pure-C to keep the static CRT
-            // off the assembler; the C implementation is functionally identical, only unoptimised.
-            case Windows(Arch.X86_64, _) => configureFlags ++ windowsFlags :+ "-DCMAKE_ASM_NASM_COMPILER=nasm"
-            case Windows(_, _)           => configureFlags ++ windowsFlags :+ "-DOPENSSL_NO_ASM=ON"
-            case _                       => configureFlags
-          }
-        )
+        .cmake("crypto")
+        .configure {
+          // x86_64 assembles with NASM, which ignores CMAKE_MSVC_RUNTIME_LIBRARY. aarch64 assembles
+          // with the MSVC assembler, which rejects that setting and cannot be excluded from it
+          // (CMAKE_MSVC_RUNTIME_LIBRARY forbids a COMPILE_LANGUAGE generator expression - it is read
+          // during compiler-ABI detection), so build the aarch64 crypto pure-C to keep the static CRT
+          // off the assembler; the C implementation is functionally identical, only unoptimised.
+          case Windows(Arch.X86_64, _) => configureFlags ++ windowsFlags :+ "-DCMAKE_ASM_NASM_COMPILER=nasm"
+          case Windows(_, _)           => configureFlags ++ windowsFlags :+ "-DOPENSSL_NO_ASM=ON"
+          case _                       => configureFlags
+        }
         .options(closure)
     )
 
@@ -92,55 +87,36 @@ object KufuliNative {
   // count, not on how many OS threads compute them, so the hash is byte-identical while the build
   // gains no pthread dependency (and never spawns a thread on the musl static row). OPTTARGET=
   // empties the Makefile's -march, so the archive is the compiler's default baseline rather than
-  // -march=native - reproducible and safe to cross-compile. sbt-snx requires a backend to write its
-  // outputs under the context staging directory, so the source is copied there and built out of the
-  // cached clone.
-  private def buildArgon2(context: BuildContext): Artefacts = {
-    val buildDir = context.staging / "build"
-    IO.copyDirectory(context.source, buildDir)
-    // On MSVC, fold the target and CRT selectors into `CC` (make expands `$(CC)` at every compile;
-    // the archive step runs `ar`, so it is untouched; a command-line `CFLAGS=` would instead clobber
-    // the reference Makefile's own `CFLAGS +=`). clang - unlike the `cl.exe` aws-lc builds with - does
-    // not take its target from the vcvars environment, so a bare invocation defaults to x86_64 and
-    // emits objects the aarch64 link cannot resolve (undefined `argon2id_hash_raw`); pin the target to
-    // the build arch. The static CRT matches aws-lc and the Scala Native link.
-    val cc = context.runtime match {
+  // -march=native - reproducible and safe to cross-compile. A step writes only under the staging
+  // directory, so make builds a copy of the source there.
+  private def buildArgon2(context: BuildContext): Recipe =
+    val build = context.staging / "build"
+    val includes = build / "include"
+    def make(cc: String): Step =
+      Step.run("make", "-C", build, "libargon2.a", s"CC=$cc", "NO_THREADS=1", "OPTTARGET=")
+    context.runtime match
       case Windows(arch, Msvc) =>
-        val triple = arch match {
+        // Fold the target and CRT selectors into `CC` (make expands `$(CC)` at every compile; the
+        // archive step runs `ar`, so it is untouched; a command-line `CFLAGS=` would instead clobber
+        // the reference Makefile's own `CFLAGS +=`). clang - unlike the `cl.exe` aws-lc builds with -
+        // does not take its target from the vcvars environment, so a bare invocation defaults to
+        // x86_64 and emits objects the aarch64 link cannot resolve (undefined `argon2id_hash_raw`);
+        // pin the target to the build arch. The static CRT matches aws-lc and the Scala Native link.
+        val triple = arch match
           case Arch.X86_64  => "x86_64-pc-windows-msvc"
           case Arch.Aarch64 => "aarch64-pc-windows-msvc"
-        }
-        s"${context.clang.getAbsolutePath} --target=$triple -fms-runtime-lib=static"
-      case _ => context.clang.getAbsolutePath
-    }
-    val command = Seq(
-      "make",
-      "-C",
-      buildDir.getAbsolutePath,
-      "libargon2.a",
-      s"CC=$cc",
-      "NO_THREADS=1",
-      "OPTTARGET="
-    )
-    context.log.info(command.mkString("snx argon2: ", " ", ""))
-    val logger = ProcessLogger(line => context.log.info(line), line => context.log.error(line))
-    if (Process(command).!(logger) != 0)
-      sys.error(s"snx: libargon2 build failed: ${command.mkString(" ")}")
-    val includes = Seq(buildDir / "include")
-    context.runtime match {
-      case Windows(_, Msvc) =>
         // lld-link does not resolve `argon2id_hash_raw` from make's GNU `ar` archive (aws-lc links
         // because CMake emits an MSVC `.lib`; argon2 ships no CMakeLists). Fold the compiled objects in
         // directly - a directly-linked object is always included, so no archive symbol index is read.
-        val objects = ((buildDir / "src") ** "*.o").get().filter(_.isFile).sortBy(_.getAbsolutePath)
-        if (objects.isEmpty) sys.error(s"snx: libargon2 build produced no objects under ${(buildDir / "src").getAbsolutePath}")
-        Artefacts(objects, includes)
+        Recipe(Step.copy(context.source, build), make(s"${context.clang.getAbsolutePath} --target=$triple -fms-runtime-lib=static"))
+          .libraries(Matching(build / "src", "**/*.o"))
+          .includes(includes)
       case _ =>
-        val archive = buildDir / "libargon2.a"
-        if (!archive.isFile) sys.error(s"snx: libargon2 build produced no archive at ${archive.getAbsolutePath}")
-        Artefacts(Seq(archive), includes)
-    }
-  }
+        Recipe(Step.copy(context.source, build), make(context.clang.getAbsolutePath))
+          .libraries(build / "libargon2.a")
+          .includes(includes)
+    end match
+  end buildArgon2
 
   /** libargon2, built from source at the pinned commit and folded into the link.
     *
@@ -155,8 +131,6 @@ object KufuliNative {
       "argon2",
       Vendored
         .git(argon2Repository, argon2Commit)
-        // The token is the whole cache key for a `command` build (the build function's contents are not
-        // hashed), so it MUST change whenever `buildArgon2` changes, or a stale archive is reused.
-        .command("libargon2-static-ref-nothreads-2-winobjs")(buildArgon2)
+        .command(buildArgon2)
     )
-}
+end KufuliNative
