@@ -33,10 +33,64 @@ val bouncycastle: ModuleID = "org.bouncycastle" % "bcprov-jdk18on" % "1.87"
 val munit: ModuleID = "org.scalameta" %% "munit" % "1.3.6"
 val `munit-cats-effect`: ModuleID = "org.typelevel" %% "munit-cats-effect" % "2.2.1"
 
+// Every matrix row presents the same source files to its own copy of the rewriting tasks;
+// causing issues with two rows rewriting one file at once. We attach a tag and limit.
+val rewrite = Tags.Tag("rewrite")
+
+Global / concurrentRestrictions += Tags.limit(rewrite, 1)
+
+def rewriteSettings: List[Setting[?]] = List(
+  Compile / scalafmt := (Compile / scalafmt).tag(rewrite).value,
+  Test / scalafmt := (Test / scalafmt).tag(rewrite).value,
+  Compile / scalafix := (Compile / scalafix).tag(rewrite).evaluated,
+  Test / scalafix := (Test / scalafix).tag(rewrite).evaluated,
+  Compile / headerCreate := (Compile / headerCreate).tag(rewrite).value,
+  Test / headerCreate := (Test / headerCreate).tag(rewrite).value
+)
+
+// The tag does not reach the rewriting work of scalafmt or scalafix, which runs in inner tasks it does not mark
+// (sbt-scalafmt 2.6.2, ScalafmtPlugin.scala:494-498 and 545; sbt-scalafix 0.14.10, ScalafixPlugin.scala:522 and 559).
+// So each file is given one writer: the first row of its matrix, in the order JVM, JS, Native, whose directories hold
+// it. The checks read the same file sets, so between them the rows still check every file.
+val earlierRowDirectories = taskKey[Seq[File]]("A configuration's directories that an earlier row of this matrix reads.")
+
+def rewriteOwnership: List[Setting[?]] = List(Compile, Test).flatMap { c =>
+  def owned(files: Seq[File], taken: Seq[File]): Seq[File] =
+    files.filterNot(file => taken.exists(directory => file.toPath.startsWith(directory.toPath)))
+  List(
+    c / earlierRowDirectories := Def.uncached {
+      val data = buildStructure.value.data
+      val order = List("jvm", "js", "native")
+      def rank(ref: ProjectRef): Int =
+        (ref / virtualAxes)
+          .get(data)
+          .toList
+          .flatten
+          .collectFirst { case platform: VirtualAxis.PlatformAxis => order.indexOf(platform.directorySuffix) }
+          .getOrElse(-1)
+      def directories(ref: ProjectRef): Seq[File] =
+        (ref / c / unmanagedSourceDirectories).get(data).toList.flatten ++
+          (ref / c / unmanagedResourceDirectories).get(data).toList.flatten
+      val here = thisProjectRef.value
+      val matrix = projectMatrixBaseDirectory.value
+      loadedBuild.value.allProjectRefs
+        .map(_._1)
+        .filter(ref => (ref / projectMatrixBaseDirectory).get(data).contains(matrix) && rank(ref) < rank(here))
+        .flatMap(directories)
+    },
+    c / scalafmt / unmanagedSources := owned((c / unmanagedSources).value, (c / earlierRowDirectories).value),
+    c / scalafix / unmanagedSources := owned((c / scalafix / unmanagedSources).value, (c / earlierRowDirectories).value),
+    c / headerSources := Def.uncached(owned((c / headerSources).value, (c / earlierRowDirectories).value)),
+    c / headerResources := Def.uncached(owned((c / headerResources).value, (c / earlierRowDirectories).value))
+  )
+}
+
 val kufuli =
   projectMatrix
     .in(file("modules/core"))
     .settings(compilerSettings)
+    .settings(rewriteSettings)
+    .settings(rewriteOwnership)
     .settings(fileHeaderSettings)
     .settings(publishSettings)
     .settings(description := "Cryptography for Scala 3 over each platform's own back end: JCA, node:crypto and aws-lc")
@@ -52,6 +106,8 @@ val `kufuli-effect` =
   projectMatrix
     .in(file("modules/effect"))
     .settings(compilerSettings)
+    .settings(rewriteSettings)
+    .settings(rewriteOwnership)
     .settings(fileHeaderSettings)
     .settings(publishSettings)
     .settings(description := "kufuli's effect tier: every operation as an Eff, selected by one import")
@@ -69,6 +125,8 @@ val `kufuli-jose` =
   projectMatrix
     .in(file("modules/jose"))
     .settings(compilerSettings)
+    .settings(rewriteSettings)
+    .settings(rewriteOwnership)
     .settings(fileHeaderSettings)
     .settings(publishSettings)
     .settings(description := "JOSE and COSE over kufuli: JWS, JWT, JWK and COSE keys")
@@ -86,6 +144,8 @@ val `kufuli-password` =
   projectMatrix
     .in(file("modules/password"))
     .settings(compilerSettings)
+    .settings(rewriteSettings)
+    .settings(rewriteOwnership)
     .settings(fileHeaderSettings)
     .settings(publishSettings)
     .settings(description := "Argon2id password hashing (PHC codec, policy rehash) over kufuli")
@@ -114,6 +174,8 @@ val `kufuli-x509` =
   projectMatrix
     .in(file("modules/x509"))
     .settings(compilerSettings)
+    .settings(rewriteSettings)
+    .settings(rewriteOwnership)
     .settings(fileHeaderSettings)
     .settings(publishSettings)
     .settings(description := "X.509 path validation and stapled-OCSP verification over kufuli")
@@ -131,6 +193,8 @@ val `kufuli-tests` =
   projectMatrix
     .in(file("modules/tests"))
     .settings(compilerSettings)
+    .settings(rewriteSettings)
+    .settings(rewriteOwnership)
     .settings(fileHeaderSettings)
     .settings(publish / skip := true)
     .settings(description := "kufuli's suites: every module on every platform")
@@ -163,7 +227,7 @@ val `kufuli-tests` =
       Seq.empty[VirtualAxis],
       (p: Project) =>
         p.enablePlugins(WycheproofPlugin)
-          .settings(jsSettings ++ jsNodeSourceDirs ++ wycheproofSettings ++ corpusSettings ++ derivesTests)
+          .settings(jsSettings ++ jsNodeSourceDirs ++ wycheproofSettings ++ corpusSettings ++ nodeNativeTests)
           .dependsOn(
             kufuli.js(scala3),
             `kufuli-effect`.js(scala3),
@@ -178,9 +242,11 @@ val `kufuli-tests` =
       (p: Project) =>
         p.enablePlugins(WycheproofPlugin)
           .settings(
-            wycheproofSettings ++ corpusSettings ++ derivesTests ++ NativePlatformPlugin.testLinkSettings ++ NativePlatformPlugin.provisionAwsLc ++
+            wycheproofSettings ++ corpusSettings ++ nodeNativeTests ++ NativePlatformPlugin.testLinkSettings ++ NativePlatformPlugin.provisionAwsLc ++
               NativePlatformPlugin.provisionArgon2
           )
+          // The suites' C includes kufuli_pages.h as an engine's C layer does, through an include path of its own.
+          .settings(SNX.includeDirs += (LocalRootProject / baseDirectory).value / "modules/core/src/main/resources/scala-native")
           .dependsOn(
             kufuli.snxNative(scala3),
             `kufuli-effect`.snxNative(scala3),
@@ -193,6 +259,8 @@ val `kufuli-tests` =
 val `kufuli-jvm` =
   projectMatrix
     .in(file(".jvm"))
+    .settings(rewriteSettings)
+    .settings(rewriteOwnership)
     .jvmPlatform(Seq(scala3))
     .settings(publish / skip := true)
     .aggregate(kufuli, `kufuli-effect`, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
@@ -200,6 +268,8 @@ val `kufuli-jvm` =
 val `kufuli-js` =
   projectMatrix
     .in(file(".js"))
+    .settings(rewriteSettings)
+    .settings(rewriteOwnership)
     .jsPlatform(Seq(scala3))
     .defaultAxes(VirtualAxis.js, VirtualAxis.scalaABIVersion(scala3))
     .settings(publish / skip := true)
@@ -208,6 +278,8 @@ val `kufuli-js` =
 val `kufuli-native` =
   projectMatrix
     .in(file(".native"))
+    .settings(rewriteSettings)
+    .settings(rewriteOwnership)
     .snxPlatform(Seq(scala3))
     .defaultAxes(SNX.axis, VirtualAxis.scalaABIVersion(scala3))
     .settings(publish / skip := true)
@@ -224,7 +296,7 @@ def jsNodeSourceDirs: List[Setting[?]] = List(
 )
 
 // The cases for a public key derived from a private one, on the back ends that derive it (Node, aws-lc).
-def derivesTests: List[Setting[?]] = List(Test / unmanagedSourceDirectories += (Test / sourceDirectory).value / "scala-derives")
+def nodeNativeTests: List[Setting[?]] = List(Test / unmanagedSourceDirectories += (Test / sourceDirectory).value / "scala-node-native")
 
 def corpusSettings: List[Setting[?]] = List(
   Test / KufuliBuild.corpusGenerate := Def.uncached {
@@ -269,10 +341,17 @@ def wycheproofSettings: List[Setting[?]] = List(
     "aes_gcm_test.json",
     "aes_gcm_siv_test.json",
     "aes_kwp_test.json",
+    "aes_wrap_test.json",
     "chacha20_poly1305_test.json",
     "xchacha20_poly1305_test.json",
     "ecdsa_secp256r1_sha256_p1363_test.json",
+    "ecdsa_secp384r1_sha384_p1363_test.json",
+    "ecdsa_secp521r1_sha512_p1363_test.json",
+    "ecdsa_secp256k1_sha256_p1363_test.json",
     "ed25519_test.json",
+    "mldsa_44_verify_test.json",
+    "mldsa_65_verify_test.json",
+    "mldsa_87_verify_test.json",
     "mlkem_768_test.json",
     "mlkem_1024_test.json"
   )

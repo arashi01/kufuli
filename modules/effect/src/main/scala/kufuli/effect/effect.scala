@@ -55,6 +55,21 @@ given tier: EffectTier:
     def hasher()(using Hashing[D]): EffResource[Nothing, Hasher[D]] =
       EffResource.make(Eff.suspend(HashSpec.hasher(h)()))(x => Eff.suspend(x.close()))
 
+    /** Digests a source of any length: `next` yields chunks until `None`, `progress` hears the
+      * running byte count, and cancelling the fibre stops between chunks.
+      */
+    def digest[E <: Throwable](next: Eff[E, Option[Slice[Read]]], progress: Long => UEff[Unit])(using Hashing[D]): Eff[E, Digest[D]] =
+      hasher().use { x =>
+        def loop(total: Long): Eff[E, Digest[D]] =
+          next.flatMap {
+            case None        => Eff.suspend(x.digest)
+            case Some(chunk) =>
+              Eff.suspend(x.update(chunk)).flatMap(_ => progress(total + chunk.length)).flatMap(_ => loop(total + chunk.length))
+          }
+        loop(0)
+      }
+  end extension
+
   // ---- hold keys ----
   extension [A <: Algorithm](t: KeyType[A])
     def generate()(using Keys[A], KeyType.Unparameterised[A]): UEff[KeyPair[A]] = Eff.suspend(KeyType.generate(t)())
@@ -138,6 +153,13 @@ given tier: EffectTier:
       Eff.suspend(SecretKey.seal(k)(plaintext, aad))
     def open(box: SealedBox[A], aad: Slice[Read])(using AEAD[A], AeadSpec[A]): Eff[AuthFailed.type, Slice[Write]] =
       Eff.delay(SecretKey.open(k)(box, aad))
+    def cipher()(using AEAD[A], AeadSpec[A]): EffResource[Nothing, Cipher[A]] =
+      EffResource.make(Eff.suspend(SecretKey.cipher(k)()))(c => Eff.suspend(c.close()))
+    def cipher(limits: AeadLimits)(using AEAD[A], AeadSpec[A]): EffResource[Nothing, Cipher[A]] =
+      EffResource.make(Eff.suspend(SecretKey.cipher(k)(limits)))(c => Eff.suspend(c.close()))
+    def headerProtector()(using HeaderProtection[A]): EffResource[Nothing, HeaderProtector[A]] =
+      EffResource.make(Eff.suspend(SecretKey.headerProtector(k)()))(h => Eff.suspend(h.close()))
+  end extension
   extension [H <: HashAlgorithm](k: SecretKey[HMAC[H]])
     def tag(data: Slice[Read])(using MAC[H]): UEff[Tag[HMAC[H]]] = Eff.suspend(SecretKey.tag(k)(data))
     @targetName("verifyTag") def verify(data: Slice[Read], tag: Tag[HMAC[H]])(using MAC[H]): Eff[SignatureRejected.type, Unit] =
@@ -166,6 +188,8 @@ given tier: EffectTier:
       Eff.delay(Keyring.verify(ring)(data, tag))
 
   // ---- derivation ----
+  extension (door: PRK.type)
+    @targetName("prkOf") def of(hash: HashSpec[? <: SHA2])(bytes: Slice[Read]): Eff[InvalidKey, PRK] = Eff.delay(PRK.of(PRK)(hash)(bytes))
   extension (h: HKDF.type)
     def extract(hash: HashSpec[? <: SHA2], salt: Slice[Read], ikm: Slice[Read])(using KDF): UEff[PRK] =
       Eff.suspend(HKDF.extract(HKDF)(hash, salt, ikm))
@@ -181,4 +205,109 @@ given tier: EffectTier:
     def deriveKey[A <: AeadAlgorithm](hash: HashSpec[? <: SHA2], salt: Slice[Read], info: Slice[Read], as: AeadSpec[A])(using
       KDF): UEff[SecretKey[A]] =
       Eff.suspend(SharedSecret.deriveKey(z)(hash, salt, info, as))
+
+  // ---- recipes ----
+  extension (h: HPKE.type)
+    def seal[A <: AeadAlgorithm](suite: HPKE.Suite[A], to: PublicKey[X25519], info: Slice[Read], aad: Slice[Read], plaintext: Slice[Read])(
+      using
+      Keys[X25519],
+      RawKeys[X25519],
+      Agreement[X25519],
+      AEAD[A],
+      KDF,
+      Random
+    ): UEff[HPKE.Sealed] = Eff.suspend(HPKE.seal(HPKE)(suite, to, info, aad, plaintext))
+    def open[A <: AeadAlgorithm](suite: HPKE.Suite[A], recipient: KeyPair[X25519], box: HPKE.Sealed, info: Slice[Read], aad: Slice[Read])(
+      using
+      RawKeys[X25519],
+      Agreement[X25519],
+      AEAD[A],
+      KDF
+    ): Eff[AuthFailed.type | InvalidKey, Slice[Write]] = Eff.delay(HPKE.open(HPKE)(suite, recipient, box, info, aad))
+
+    /** Opens with a key a holder keeps: the holder computes the Diffie-Hellman output. */
+    @targetName("openHeld")
+    def open[E <: Throwable, A <: AeadAlgorithm](
+      suite: HPKE.Suite[A],
+      recipient: HeldAgreement[E, X25519],
+      box: HPKE.Sealed,
+      info: Slice[Read],
+      aad: Slice[Read])(using
+      RawKeys[X25519],
+      AEAD[A],
+      KDF
+    ): Eff[E | AuthFailed.type | InvalidKey, Slice[Write]] =
+      Eff.delay(PublicKey.parse(PublicKey)(X25519)(Raw(box.enc.toSlice))).flatMap { ephemeral =>
+        recipient.agree(ephemeral).flatMap { shared =>
+          Eff.delay {
+            val dh = shared.use(_.toArray)
+            shared.destroy()
+            HPKE.openWith(suite, dh, PublicKey.raw(recipient.publicKey).toSlice.toArray, box, info, aad)
+          }
+        }
+      }
+  end extension
+  extension (e: Escrow.type)
+    def split[A <: AeadAlgorithm](root: SecretKey[A], keeper: SecretKey[HMAC[SHA256]], organisation: PublicKey[X25519])(using
+      Keys[X25519],
+      RawKeys[X25519],
+      Agreement[X25519],
+      AEAD[ChaCha20Poly1305],
+      KDF,
+      MAC[SHA256],
+      Wrap[AES256KWP],
+      WrapSpec[AES256KWP],
+      Random
+    ): UEff[Escrow.Record] = Eff.suspend(Escrow.split(Escrow)(root, keeper, organisation))
+    def recover[A <: AeadAlgorithm](record: Escrow.Record, keeper: SecretKey[HMAC[SHA256]], organisationShare: Slice[Read], as: AeadSpec[A])(
+      using
+      KDF,
+      MAC[SHA256],
+      Wrap[AES256KWP]
+    ): Eff[AuthFailed.type | InvalidKey, SecretKey[A]] = Eff.delay(Escrow.recover(Escrow)(record, keeper, organisationShare, as))
+  end extension
+  extension (door: PageSealer.type)
+    def prepare(key: SecretKey[XChaCha20Poly1305])(using PageSealer.Engines): EffResource[Nothing, PageSealer] =
+      EffResource.make(Eff.suspend(PageSealer.prepare(PageSealer)(key)))(p => Eff.suspend(p.close()))
+    def transient()(using PageSealer.Engines, Random): EffResource[Nothing, PageSealer] =
+      EffResource.make(Eff.suspend(PageSealer.transient(PageSealer)()))(p => Eff.suspend(p.close()))
 end tier
+
+/** A key held where the program cannot read it - a TPM, a PKCS#11 token, a cloud KMS through the
+  * developer's own client - typed by what its holder can do. Effect-tier only, since a holder's
+  * operation may be a device call or a network call. kufuli ships no provider SDK: a developer
+  * brings a holder by implementing the trait it serves.
+  */
+trait Holder[E <: Throwable]
+
+/** Protects a root's bytes under the holder (TPM sealing, DPAPI, a KMS's encrypt) and recovers
+  * them.
+  */
+trait Sealing[E <: Throwable] extends Holder[E]:
+  def seal[A <: AeadAlgorithm](root: SecretKey[A]): Eff[E, Bytes]
+  def unseal[A <: AeadAlgorithm](sealedRoot: Slice[Read], as: AeadSpec[A]): Eff[E | AuthFailed.type, SecretKey[A]]
+
+/** Signs with a key the holder keeps, under a named scheme; the public key is ordinary. */
+trait HeldSigning[E <: Throwable, A <: SignatureAlgorithm] extends Holder[E]:
+  def publicKey: PublicKey[A]
+  def sign(data: Slice[Read], scheme: Scheme[A]): Eff[E, Signature[A]]
+
+/** Agrees with a key the holder keeps (TPM2_ECDH_ZGen, the Secure Enclave, a KMS's agreement). */
+trait HeldAgreement[E <: Throwable, A <: AgreementAlgorithm] extends Holder[E]:
+  def publicKey: PublicKey[A]
+  def agree(peer: PublicKey[A]): Eff[E, SharedSecret]
+
+/** Decrypts with an RSA key the holder keeps (TPM2_RSA_Decrypt, PKCS#11, a KMS). */
+trait HeldDecryption[E <: Throwable] extends Holder[E]:
+  def publicKey: PublicKey[RSA]
+  def decrypt(ciphertext: Slice[Read], scheme: OAEP): Eff[E | AuthFailed.type, Slice[Write]]
+
+object HeldSigning:
+  /** A key kufuli holds is a holder too, so a recipe written over `HeldSigning` takes either. */
+  def local[A <: SignatureAlgorithm](pair: KeyPair[A])(using s: Signing[A]): HeldSigning[Nothing, A] = new HeldSigning[Nothing, A]:
+    def publicKey: PublicKey[A] = pair.publicKey
+    def sign(data: Slice[Read], scheme: Scheme[A]): UEff[Signature[A]] = Eff.suspend(PrivateKey.sign(pair.privateKey)(data, scheme))
+object HeldAgreement:
+  def local[A <: AgreementAlgorithm](pair: KeyPair[A])(using a: Agreement[A]): HeldAgreement[Nothing, A] = new HeldAgreement[Nothing, A]:
+    def publicKey: PublicKey[A] = pair.publicKey
+    def agree(peer: PublicKey[A]): UEff[SharedSecret] = Eff.suspend(PrivateKey.agree(pair.privateKey)(peer))

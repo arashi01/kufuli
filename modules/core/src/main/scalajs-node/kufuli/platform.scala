@@ -41,6 +41,9 @@ private[kufuli] type PublicHandle = js.Dynamic
 private[kufuli] type PrivateHandle = js.Dynamic
 private[kufuli] type SecretHandle = js.Dynamic
 
+/** No page sealer off Scala Native, so no context to hand over. */
+private[kufuli] type PageHandle = Nothing
+
 private[kufuli] object Platform:
   // Nothing a KeyObject holds is freed under a use: the JavaScript collector owns it, and a KeyObject has
   // no destroy, so `destroy` drops kufuli's reference and refuses later uses.
@@ -61,11 +64,13 @@ private[kufuli] object Platform:
     case DER.Alg.P256      => Some(node.p256)
     case DER.Alg.P384      => Some(node.p384)
     case DER.Alg.P521      => Some(node.p521)
+    case DER.Alg.Secp256k1 => Some(node.secp256k1)
+    case DER.Alg.MLDSA44   => Some(node.mldsa44)
     case DER.Alg.MLDSA65   => Some(node.mldsa65)
+    case DER.Alg.MLDSA87   => Some(node.mldsa87)
     case DER.Alg.MLKEM768  => Some(node.mlkem768)
     case DER.Alg.MLKEM1024 => Some(node.mlkem1024)
     case DER.Alg.RSA       => Some(node.rsa)
-    case _                 => None
 end Platform
 
 private[kufuli] object node:
@@ -128,6 +133,16 @@ private[kufuli] object node:
       require(n == dst.length, "the sealed length is the plaintext's and the tag")
     private[kufuli] def decrypt(key: SecretHandle, nonce: Slice[Read], aad: Slice[Read], ciphertext: Slice[Read]): Option[Array[Byte]] =
       open(name, key, nonce, aad, ciphertext)
+    // node:crypto has no reusable AEAD context: each record takes a cipher over the same KeyObject.
+    private[kufuli] def engine(key: SecretHandle): Cipher.Engine = new Cipher.Engine:
+      private[kufuli] def encrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Int =
+        Slice.of(seal(name, key, nonce, aad, src)).copyInto(dst)
+      private[kufuli] def decrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Option[Int] =
+        open(name, key, nonce, aad, src).map { p =>
+          try Slice.of(p).copyInto(dst)
+          finally Slice.of(p).wipe()
+        }
+      def close(): Unit = ()
 
   final class Family[A <: Algorithm](kind: String, options: Int => js.Object, val der: DER.Alg) extends Keys[A]:
     private[kufuli] def generate(bits: Int): (PublicHandle, PrivateHandle) =
@@ -188,7 +203,10 @@ private[kufuli] object node:
   val p256: Family[P256] = Family("ec", curve("P-256"), DER.Alg.P256)
   val p384: Family[P384] = Family("ec", curve("P-384"), DER.Alg.P384)
   val p521: Family[P521] = Family("ec", curve("P-521"), DER.Alg.P521)
+  val secp256k1: Family[Secp256k1] = Family("ec", curve("secp256k1"), DER.Alg.Secp256k1)
+  val mldsa44: Family[MLDSA44] = Family("ml-dsa-44", none, DER.Alg.MLDSA44)
   val mldsa65: Family[MLDSA65] = Family("ml-dsa-65", none, DER.Alg.MLDSA65)
+  val mldsa87: Family[MLDSA87] = Family("ml-dsa-87", none, DER.Alg.MLDSA87)
   val mlkem768: Family[MLKEM768] = Family("ml-kem-768", none, DER.Alg.MLKEM768)
   val mlkem1024: Family[MLKEM1024] = Family("ml-kem-1024", none, DER.Alg.MLKEM1024)
   val rsa: Family[RSA] = Family("rsa", bits => js.Dynamic.literal(modulusLength = bits), DER.Alg.RSA)
@@ -268,6 +286,26 @@ private[kufuli] object node:
     private[kufuli] def decrypt(key: PrivateHandle, ciphertext: Slice[Read], scheme: RSAEncryption): Option[Array[Byte]] =
       try Some(out(c.privateDecrypt(options(key, scheme), in(ciphertext))))
       catch case _: js.JavaScriptException => None
+
+  // RFC 9001 5.4: AES-ECB of the sample, or OpenSSL's `chacha20`, whose 16-byte IV is exactly the sample - a 4-byte
+  // little-endian counter, then the 12-byte nonce - over 5 zero bytes. Prepared once per protector: one AES-ECB cipher,
+  // padding off, one `update` per sample; ChaCha20's cipher is made per sample, since node:crypto takes a cipher's IV
+  // only at its creation.
+  def headerProtection[A <: AeadAlgorithm](chacha: Boolean): HeaderProtection[A] = new HeaderProtection[A]:
+    private[kufuli] def engine(key: SecretHandle): HeaderProtector.Engine =
+      val ecb =
+        if chacha then None
+        else
+          val cipher = c.createCipheriv(s"aes-${Platform.secretLength(key) * 8}-ecb", key, jsNull)
+          val _ = cipher.setAutoPadding(false)
+          Some(cipher)
+      val zeros = byteArray2Int8Array(new Array[Byte](5))
+      new HeaderProtector.Engine:
+        private[kufuli] def mask(sample: Slice[Read], dst: Slice[Write]): Unit =
+          val stream = ecb.fold(out(c.createCipheriv("chacha20", key, in(sample)).update(zeros)))(e => out(e.update(in(sample))))
+          val _ = Slice.of(stream).take(5).copyInto(dst)
+        def close(): Unit = ()
+    end engine
 end node
 
 // ---- the Node capability table ----------------------------------------------------------------
@@ -279,6 +317,8 @@ private[kufuli] trait HashingPlatform:
   given sha384: Hashing[SHA384] = node.hashing("sha384")
   given sha512: Hashing[SHA512] = node.hashing("sha512")
   given sha3_256: Hashing[SHA3_256] = node.hashing("sha3-256")
+  given keccak256: Hashing[Keccak256] = node.hashing("keccak-256")
+  given md5: Hashing[interop.MD5] = node.hashing("md5")
 private[kufuli] trait MacPlatform:
   given hmacSha1: MAC[SHA1] = node.mac("sha1")
   given hmacSha256: MAC[SHA256] = node.mac("sha256")
@@ -288,20 +328,31 @@ private[kufuli] trait AeadPlatform:
   given aes128gcm: AEAD[AES128GCM] = node.aead("aes-128-gcm")
   given aes256gcm: AEAD[AES256GCM] = node.aead("aes-256-gcm")
   given chacha: AEAD[ChaCha20Poly1305] = node.aead("chacha20-poly1305")
+  given gcmSiv: AEAD[AES256GCMSIV] = node.aead("aes-256-gcm-siv")
+private[kufuli] trait HeaderProtectionPlatform:
+  given aes128hp: HeaderProtection[AES128GCM] = node.headerProtection(chacha = false)
+  given aes256hp: HeaderProtection[AES256GCM] = node.headerProtection(chacha = false)
+  given chachaHp: HeaderProtection[ChaCha20Poly1305] = node.headerProtection(chacha = true)
 private[kufuli] trait KeysPlatform:
   given ed25519: Keys[Ed25519] = node.ed25519
   given x25519: Keys[X25519] = node.x25519
   given p256: Keys[P256] = node.p256
   given p384: Keys[P384] = node.p384
   given p521: Keys[P521] = node.p521
+  given secp256k1: Keys[Secp256k1] = node.secp256k1
+  given mldsa44: Keys[MLDSA44] = node.mldsa44
   given mldsa65: Keys[MLDSA65] = node.mldsa65
+  given mldsa87: Keys[MLDSA87] = node.mldsa87
   given mlkem768: Keys[MLKEM768] = node.mlkem768
   given mlkem1024: Keys[MLKEM1024] = node.mlkem1024
   given rsa: Keys[RSA] = node.rsa
+end KeysPlatform
 private[kufuli] trait RawKeysPlatform:
   given ed25519Raw: RawKeys[Ed25519] = node.RawFamily(node.ed25519)
   given x25519Raw: RawKeys[X25519] = node.RawFamily(node.x25519)
+  given mldsa44Raw: RawKeys[MLDSA44] = node.RawFamily(node.mldsa44)
   given mldsa65Raw: RawKeys[MLDSA65] = node.RawFamily(node.mldsa65)
+  given mldsa87Raw: RawKeys[MLDSA87] = node.RawFamily(node.mldsa87)
   given mlkem768Raw: RawKeys[MLKEM768] = node.RawFamily(node.mlkem768)
   given mlkem1024Raw: RawKeys[MLKEM1024] = node.RawFamily(node.mlkem1024)
 private[kufuli] trait DerivesPublicPlatform:
@@ -310,22 +361,34 @@ private[kufuli] trait DerivesPublicPlatform:
   given p256Public: DerivesPublic[P256] = node.derives
   given p384Public: DerivesPublic[P384] = node.derives
   given p521Public: DerivesPublic[P521] = node.derives
+  given secp256k1Public: DerivesPublic[Secp256k1] = node.derives
+  given mldsa44Public: DerivesPublic[MLDSA44] = node.derives
   given mldsa65Public: DerivesPublic[MLDSA65] = node.derives
+  given mldsa87Public: DerivesPublic[MLDSA87] = node.derives
   given mlkem768Public: DerivesPublic[MLKEM768] = node.derives
   given mlkem1024Public: DerivesPublic[MLKEM1024] = node.derives
   given rsaPublic: DerivesPublic[RSA] = node.derives
+end DerivesPublicPlatform
 private[kufuli] trait SigningPlatform:
   given ed25519Signing: Signing[Ed25519] = node.pure
   given p256Signing: Signing[P256] = node.ecdsa
   given p384Signing: Signing[P384] = node.ecdsa
   given p521Signing: Signing[P521] = node.ecdsa
+  given secp256k1Signing: Signing[Secp256k1] = node.ecdsa
+
+  /** secp256k1 for the paths whose algorithm is data. */
+  private[kufuli] def secp256k1: Option[Signing[Secp256k1]] = Some(secp256k1Signing)
+  given mldsa44Signing: Signing[MLDSA44] = node.pure
   given mldsa65Signing: Signing[MLDSA65] = node.pure
+  given mldsa87Signing: Signing[MLDSA87] = node.pure
   given rsaSigning: Signing[RSA] = node.rsaSigning
+end SigningPlatform
 private[kufuli] trait AgreementPlatform:
   given x25519Agreement: Agreement[X25519] = node.agreement
   given p256Agreement: Agreement[P256] = node.agreement
   given p384Agreement: Agreement[P384] = node.agreement
   given p521Agreement: Agreement[P521] = node.agreement
+  given secp256k1Agreement: Agreement[Secp256k1] = node.agreement
 private[kufuli] trait KemPlatform:
   given mlkem768Kem: KEM[MLKEM768] = node.kem
   given mlkem1024Kem: KEM[MLKEM1024] = node.kem
@@ -338,3 +401,6 @@ private[kufuli] trait WrapPlatform:
   given aes128kw: Wrap[AES128KW] = node.wrap("id-aes128-wrap", "a6a6a6a6a6a6a6a6")
 private[kufuli] trait RSACryptPlatform:
   given rsaCrypt: RSACrypt = node.rsaCrypt
+// The page sealer is C over aws-lc: Scala Native only.
+private[kufuli] trait PageSealerPlatform
+private[kufuli] trait PageSealerTransfer

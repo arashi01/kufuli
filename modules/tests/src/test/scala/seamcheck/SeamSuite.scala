@@ -75,4 +75,18 @@ class SeamSuite extends munit.FunSuite:
       def f(k: PrivateKey[Ed25519]) = (k.sign(boilerplate.Slice.of(Array.emptyByteArray)), Random.bytes(4), SHA256.digest(boilerplate.Slice.of(Array.emptyByteArray)))
     """))
   }
+
+  test("the Argon2 primitive is unreachable from outside kufuli, so salt custody and PHC encoding cannot be bypassed") {
+    refused(
+      typeCheckErrors("""
+      import kufuli.password.*
+      def f(a: Argon2) = a.hash(boilerplate.Slice.of(Array.emptyByteArray), boilerplate.Slice.of(new Array[Byte](16)), Argon2Params.interactive, 32)
+    """),
+      "cannot be accessed"
+    )
+    compiles(typeCheckErrors("""
+      import kufuli.password.*
+      def f(using Argon2, kufuli.Random) = "pw".hash(Argon2Params.interactive)
+    """))
+  }
 end SeamSuite

@@ -71,6 +71,35 @@ class JvmSuite extends munit.FunSuite:
     """))
   }
 
+  test("secp256k1 and Keccak-256 are absent from the JDK, and P-256 and SHA3-256 are present") {
+    refused(typeCheckErrors("""
+      import kufuli.*
+      val pair = Secp256k1.generate()
+    """),
+            "not provided"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      val d = Keccak256.digest(bytes("abc"))
+    """),
+            "not provided"
+    )
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      val pair = P256.generate()
+      val d = SHA3_256.digest(bytes("abc"))
+    """))
+  }
+
+  test("the page sealer is absent off Scala Native") {
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[XChaCha20Poly1305]) = PageSealer.prepare(k)
+    """),
+            "Scala Native only"
+    )
+  }
+
   test("the JDK derives no public key from a private one") {
     refused(typeCheckErrors("""
       import kufuli.*
@@ -78,5 +107,40 @@ class JvmSuite extends munit.FunSuite:
     """),
             "not provided"
     )
+  }
+
+  // Bytes allocated on this thread per use, over 50,000 uses after 20,000 to warm the JIT.
+  private def perUse(use: Int => Unit): Long =
+    val threads = java.lang.management.ManagementFactory.getThreadMXBean.nn.asInstanceOf[com.sun.management.ThreadMXBean] // scalafix:ok DisableSyntax.asInstanceOf; the JDK's allocation counter is on its own interface
+    var i = 0 // scalafix:ok DisableSyntax.var; a measured loop: no closure or boxing of its own
+    while i < 20000 do // scalafix:ok DisableSyntax.while
+      use(i)
+      i += 1
+    val id = Thread.currentThread().nn.threadId()
+    val before = threads.getThreadAllocatedBytes(id)
+    while i < 70000 do // scalafix:ok DisableSyntax.while
+      use(i)
+      i += 1
+    (threads.getThreadAllocatedBytes(id) - before) / 50000
+  end perUse
+
+  test("a prepared AES header protector allocates under 64 bytes per mask, and a record cipher under 2,048 per 64-byte record") {
+    val sample = hex("d1b1c98dd7689fb8ec11d242b123dc9b")
+    val mask = boilerplate.Slice.of(new Array[Byte](5))
+    val aes = AES128GCM.generate().headerProtector()
+    val maskBytes = perUse(_ => aes.mask(sample, mask))
+    aes.close()
+    assert(maskBytes < 64, s"$maskBytes bytes per AES mask")
+    val record = AES256GCM.generate().cipher(AeadLimits.of(1_000_000, 1L << 40, 1))
+    val iv = boilerplate.Slice.of(new Array[Byte](12))
+    val nonce = new Array[Byte](12)
+    val plain = boilerplate.Slice.of(new Array[Byte](64))
+    val sealedRecord = boilerplate.Slice.of(new Array[Byte](80))
+    val recordBytes = perUse { n =>
+      Nonce.xorInto(iv, n.toLong, boilerplate.Slice.of(nonce))
+      val _ = record.encrypt(sealedRecord, plain, plain.take(0), boilerplate.Slice.of(nonce))
+    }
+    record.close()
+    assert(recordBytes < 2048, s"$recordBytes bytes per 64-byte record")
   }
 end JvmSuite

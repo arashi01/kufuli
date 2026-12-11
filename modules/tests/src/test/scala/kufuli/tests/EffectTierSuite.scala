@@ -133,6 +133,22 @@ class EffectTierSuite extends munit.CatsEffectSuite:
     tiered(typeCheckErrors("""import kufuli.*; import kufuli.effect.given; def f(p: PRK): boilerplate.Slice[boilerplate.Write] = HKDF.expandLabel(SHA256, p, "key", bytes(""), 32)"""))
     tiered(typeCheckErrors("""import kufuli.*; import kufuli.effect.given; def f: boilerplate.Slice[boilerplate.Write] = PBKDF2.derive(SHA256, bytes("p"), bytes("s"), 1, 32)"""))
     tiered(typeCheckErrors("""import kufuli.*; import kufuli.effect.given; def f(z: SharedSecret): SecretKey[AES256GCM] = z.deriveKey(SHA256, bytes(""), bytes(""), AES256GCM)"""))
+    tiered(typeCheckErrors("""import kufuli.*; import kufuli.effect.given; def f(k: SecretKey[AES256GCM]): Cipher[AES256GCM] = k.cipher()"""))
+    tiered(
+      typeCheckErrors(
+        """import kufuli.*; import kufuli.effect.given; def f(k: SecretKey[AES256GCM]): Cipher[AES256GCM] = k.cipher(AeadLimits.default)"""
+      )
+    )
+    tiered(
+      typeCheckErrors(
+        """import kufuli.*; import kufuli.effect.given; def f(k: SecretKey[AES128GCM]): HeaderProtector[AES128GCM] = k.headerProtector()"""
+      )
+    )
+    tiered(typeCheckErrors("""import kufuli.*; import kufuli.effect.given; def f: Either[InvalidKey, PRK] = PRK.of(SHA256)(bytes("x"))"""))
+    tiered(typeCheckErrors("""import kufuli.*; import kufuli.effect.given; def f(r: PublicKey[X25519]): HPKE.Sealed = HPKE.seal(HPKE.Suite.X25519AES128GCM, r, bytes(""), bytes(""), bytes("m"))"""))
+    tiered(typeCheckErrors("""import kufuli.*; import kufuli.effect.given; def f(r: KeyPair[X25519], b: HPKE.Sealed): Either[AuthFailed.type | InvalidKey, boilerplate.Slice[boilerplate.Write]] = HPKE.open(HPKE.Suite.X25519AES128GCM, r, b, bytes(""), bytes(""))"""))
+    tiered(typeCheckErrors("""import kufuli.*; import kufuli.effect.given; def f(k: SecretKey[AES256GCM], h: SecretKey[HMAC[SHA256]], o: PublicKey[X25519]): Escrow.Record = Escrow.split(k, h, o)"""))
+    tiered(typeCheckErrors("""import kufuli.*; import kufuli.effect.given; def f(r: Escrow.Record, h: SecretKey[HMAC[SHA256]]): Either[AuthFailed.type | InvalidKey, SecretKey[AES256GCM]] = Escrow.recover(r, h, bytes(""), AES256GCM)"""))
   }
 
   test("an effect program seals and opens, signs and verifies, and digests as the direct forms do") {
@@ -178,5 +194,69 @@ class EffectTierSuite extends munit.CatsEffectSuite:
         }
       }
     }
+  }
+
+  test("a streamed digest equals the one-shot digest and reports the running byte count after each chunk") {
+    val chunks = scala.collection.mutable.Queue(bytes("a" * 10), bytes("b" * 10), bytes("c" * 23))
+    val seen = scala.collection.mutable.ArrayBuffer.empty[Long]
+    val whole = kufuli.HashSpec.digest(SHA256)(bytes("a" * 10 + "b" * 10 + "c" * 23))
+    SHA256.digest(Eff.suspend(chunks.removeHeadOption()), (n: Long) => Eff.suspend(seen += n).void).absolve.map { streamed =>
+      assertEquals(streamed, whole)
+      assertEquals(seen.toList, List(10L, 20L, 43L))
+    }
+  }
+
+  test("a streamed digest carries its source's typed error") {
+    val failing: Eff[boilerplate.codec.Malformed, Option[boilerplate.Slice[boilerplate.Read]]] =
+      Eff.fail(boilerplate.codec.Malformed("a short read"))
+    SHA256.digest(failing, (_: Long) => Eff.unit).either.absolve.map { r =>
+      assertEquals(r.left.map(_.getMessage), Left("a short read"))
+    }
+  }
+
+  // The fibre sees a cancel at its next yield, so a few hundred chunks may pass first; a loop that ignored it would read
+  // on until the bound inside the source ends it as an error, not a cancellation.
+  test("a streamed digest is cancelled between chunks: its fibre ends cancelled, not by running past the request") {
+    val reads = java.util.concurrent.atomic.AtomicInteger(0)
+    val requested = java.util.concurrent.atomic.AtomicInteger(Int.MaxValue)
+    val endless: UEff[Option[boilerplate.Slice[boilerplate.Read]]] = Eff.suspend {
+      val n = reads.incrementAndGet()
+      if n - requested.get() > 10000 then throw AssertionError(s"read $n chunks, ${n - requested.get()} after the cancel") // scalafix:ok DisableSyntax.throw; the bound fails the fibre
+      Some(bytes("x" * 1024))
+    }
+    def until(n: Int): IO[Unit] = IO.cede *> IO.delay(reads.get() >= n).ifM(IO.unit, until(n))
+    for
+      fibre <- SHA256.digest(endless, (_: Long) => Eff.unit).absolve.start
+      _ <- until(3)
+      _ <- IO.delay(requested.set(reads.get()))
+      _ <- fibre.cancel
+      outcome <- fibre.join
+    yield assert(outcome.isCanceled, s"the fibre ended $outcome")
+  }
+
+  test("a key kufuli holds serves as a signing holder: it signs under the scheme named, which its public key verifies") {
+    val pair = KeyType.generate(kufuli.P256)()
+    val holder = kufuli.effect.HeldSigning.local(pair)
+    holder.sign(bytes("payload"), Scheme.ECDSA(SHA384)).absolve.map { sig =>
+      assertEquals(PublicKey.verify(holder.publicKey)(bytes("payload"), sig, Scheme.ECDSA(SHA384)), Right(()))
+    }
+  }
+
+  test("HPKE opens RFC 9180 A.1.1 through an agreement holder, and a holder's typed error is the open's") {
+    import Vectors.*
+    val box = HPKE.Sealed(boilerplate.Bytes(unhex(hpke_pkEm)), boilerplate.Bytes(unhex(hpke_ct)))
+    val unavailable = boilerplate.codec.Malformed("the token is not present")
+    def failing(pair: KeyPair[kufuli.X25519]) = new kufuli.effect.HeldAgreement[boilerplate.codec.Malformed, kufuli.X25519]:
+      def publicKey: PublicKey[kufuli.X25519] = pair.publicKey
+      def agree(peer: PublicKey[kufuli.X25519]): Eff[boilerplate.codec.Malformed, SharedSecret] = Eff.fail(unavailable)
+    for
+      pk <- PublicKey.parse(kufuli.X25519)(Raw(hex(hpke_pkRm))).absolve
+      sk <- PrivateKey.of(kufuli.X25519)(hex(hpke_skRm)).absolve
+      pair = KeyPair(pk, sk)
+      r <- HPKE.open(HPKE.Suite.X25519AES128GCM, kufuli.effect.HeldAgreement.local(pair), box, hex(hpke_info), hex(hpke_aad)).either.absolve
+      f <- HPKE.open(HPKE.Suite.X25519AES128GCM, failing(pair), box, hex(hpke_info), hex(hpke_aad)).either.absolve
+    yield
+      assertEquals(r.map(hexOf(_)), Right(hpke_pt))
+      assertEquals(f.map(_ => ()), Left(unavailable))
   }
 end EffectTierSuite

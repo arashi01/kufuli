@@ -12,9 +12,11 @@
 
 #include <stdint.h>
 #include <string.h>
+#include "kufuli_pages.h"
 #include <openssl/aead.h>
 #include <openssl/aes.h>
 #include <openssl/bytestring.h>
+#include <openssl/chacha.h>
 #include <openssl/digest.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
@@ -25,14 +27,16 @@
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 
-// md: 1 SHA-1, 256/384/512 SHA-2, 3256 SHA3-256
+// md: 1 SHA-1, 5 MD5, 256/384/512 SHA-2, 3256 SHA3-256, 9256 Keccak-256
 static const EVP_MD *kufuli_md(int alg) {
   switch (alg) {
     case 1: return EVP_sha1();
+    case 5: return EVP_md5();
     case 256: return EVP_sha256();
     case 384: return EVP_sha384();
     case 512: return EVP_sha512();
     case 3256: return EVP_sha3_256();
+    case 9256: return EVP_keccak256();
     default: return NULL;
   }
 }
@@ -99,7 +103,24 @@ int kufuli_aead_open(int alg, const uint8_t *key, size_t key_len, const uint8_t 
   return ok;
 }
 
-// kind: 1 Ed25519, 2 X25519, 3 P-256, 4 ML-DSA-65, 6 P-384, 7 P-521, 10 ML-KEM-768, 11 ML-KEM-1024
+// The record tier's engine: one context for the key's life, so its key schedule is computed once.
+EVP_AEAD_CTX *kufuli_aead_ctx_new(int alg, const uint8_t *key, size_t key_len) {
+  return EVP_AEAD_CTX_new(kufuli_aead(alg), key, key_len, EVP_AEAD_DEFAULT_TAG_LENGTH);
+}
+int kufuli_aead_ctx_seal(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t *out_len, size_t max_out, const uint8_t *nonce,
+                         size_t nonce_len, const uint8_t *in, size_t in_len, const uint8_t *ad, size_t ad_len) {
+  return EVP_AEAD_CTX_seal(ctx, out, out_len, max_out, nonce, nonce_len, in, in_len, ad, ad_len);
+}
+int kufuli_aead_ctx_open(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t *out_len, size_t max_out, const uint8_t *nonce,
+                         size_t nonce_len, const uint8_t *in, size_t in_len, const uint8_t *ad, size_t ad_len) {
+  int ok = EVP_AEAD_CTX_open(ctx, out, out_len, max_out, nonce, nonce_len, in, in_len, ad, ad_len);
+  if (!ok) OPENSSL_cleanse(out, max_out);
+  return ok;
+}
+void kufuli_aead_ctx_free(EVP_AEAD_CTX *ctx) { EVP_AEAD_CTX_free(ctx); }
+
+// kind: 1 Ed25519, 2 X25519, 3 P-256, 4 ML-DSA-65, 5 secp256k1, 6 P-384, 7 P-521, 8 ML-DSA-44, 9 ML-DSA-87,
+// 10 ML-KEM-768, 11 ML-KEM-1024
 EVP_PKEY *kufuli_keygen(int kind) {
   EVP_PKEY *key = NULL;
   EVP_PKEY_CTX *ctx = NULL;
@@ -108,9 +129,12 @@ EVP_PKEY *kufuli_keygen(int kind) {
     case 1: ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL); break;
     case 2: ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, NULL); break;
     case 3: curve = NID_X9_62_prime256v1; break;
+    case 5: curve = NID_secp256k1; break;
     case 6: curve = NID_secp384r1; break;
     case 7: curve = NID_secp521r1; break;
     case 4: pq = NID_MLDSA65; break;
+    case 8: pq = NID_MLDSA44; break;
+    case 9: pq = NID_MLDSA87; break;
     case 10: kem = NID_MLKEM768; break;
     case 11: kem = NID_MLKEM1024; break;
     default: return NULL;
@@ -285,5 +309,84 @@ int kufuli_rsa_crypt(int encrypt, EVP_PKEY *key, int padding, int md, int mgf1, 
   if (ok && padding == RSA_PKCS1_OAEP_PADDING) ok = EVP_PKEY_CTX_set_rsa_oaep_md(ctx, kufuli_md(md)) && EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, kufuli_md(mgf1));
   if (ok) ok = encrypt ? EVP_PKEY_encrypt(ctx, out, out_len, in, n) : EVP_PKEY_decrypt(ctx, out, out_len, in, n);
   EVP_PKEY_CTX_free(ctx);
+  return ok;
+}
+
+// QUIC header protection (RFC 9001 5.4), one context per protector: the AES key schedule made once, or the ChaCha20
+// key kept. The mask for a 16-byte sample is AES-ECB of the sample, or ChaCha20 at counter = sample[0..4]
+// (little-endian) and nonce = sample[4..16] over 5 zero bytes.
+typedef struct { int chacha; AES_KEY aes; uint8_t key[32]; } kufuli_hp;
+
+kufuli_hp *kufuli_hp_new(int chacha, const uint8_t *key, size_t key_len) {
+  kufuli_hp *hp = OPENSSL_malloc(sizeof(kufuli_hp));
+  if (hp == NULL) return NULL;
+  memset(hp, 0, sizeof(kufuli_hp));
+  hp->chacha = chacha;
+  int ok = chacha ? key_len == 32 : AES_set_encrypt_key(key, (unsigned)key_len * 8, &hp->aes) == 0;
+  if (chacha && ok) memcpy(hp->key, key, 32);
+  if (!ok) {
+    OPENSSL_free(hp);
+    return NULL;
+  }
+  return hp;
+}
+
+int kufuli_hp_mask(const kufuli_hp *hp, const uint8_t *sample, uint8_t *mask) {
+  if (hp->chacha) {
+    static const uint8_t zeros[5] = {0};
+    uint32_t counter = (uint32_t)sample[0] | (uint32_t)sample[1] << 8 | (uint32_t)sample[2] << 16 | (uint32_t)sample[3] << 24;
+    CRYPTO_chacha_20(mask, zeros, 5, hp->key, sample + 4, counter);
+    return 1;
+  }
+  uint8_t block[16];
+  AES_encrypt(sample, block, &hp->aes);
+  memcpy(mask, block, 5);
+  OPENSSL_cleanse(block, sizeof(block));
+  return 1;
+}
+
+void kufuli_hp_free(kufuli_hp *hp) {
+  if (hp == NULL) return;
+  OPENSSL_cleanse(hp, sizeof(kufuli_hp));
+  OPENSSL_free(hp);
+}
+
+// The page sealer: XChaCha20-Poly1305 under one prepared context, each page's nonce drawn fresh and kept in its
+// reserve after the tag.
+struct kufuli_pages { EVP_AEAD_CTX ctx; };
+
+kufuli_pages *kufuli_pages_new(const uint8_t *key, size_t key_len) {
+  kufuli_pages *p = OPENSSL_malloc(sizeof(kufuli_pages));
+  if (p == NULL) return NULL;
+  if (!EVP_AEAD_CTX_init(&p->ctx, EVP_aead_xchacha20_poly1305(), key, key_len, 16, NULL)) {
+    OPENSSL_free(p);
+    return NULL;
+  }
+  return p;
+}
+
+void kufuli_pages_free(kufuli_pages *p) {
+  if (p == NULL) return;
+  EVP_AEAD_CTX_cleanup(&p->ctx);  // erases the key schedule
+  OPENSSL_free(p);
+}
+
+int kufuli_page_seal(const kufuli_pages *p, uint8_t *page, size_t size, const uint8_t *identity, size_t identity_len) {
+  if (size <= KUFULI_PAGE_RESERVE) return 0;
+  size_t body = size - KUFULI_PAGE_RESERVE, out_len = 0;
+  uint8_t *nonce = page + body + 16;
+  if (!RAND_bytes(nonce, 24)) return 0;
+  return EVP_AEAD_CTX_seal(&p->ctx, page, &out_len, body + 16, nonce, 24, page, body, identity, identity_len) &&
+         out_len == body + 16;
+}
+
+int kufuli_page_open(const kufuli_pages *p, uint8_t *page, size_t size, const uint8_t *identity, size_t identity_len) {
+  if (size <= KUFULI_PAGE_RESERVE) return 0;
+  size_t body = size - KUFULI_PAGE_RESERVE, out_len = 0;
+  uint8_t nonce[24];
+  memcpy(nonce, page + body + 16, 24);
+  int ok = EVP_AEAD_CTX_open(&p->ctx, page, &out_len, body, nonce, 24, page, body + 16, identity, identity_len) &&
+           out_len == body;
+  if (!ok) OPENSSL_cleanse(page, body);
   return ok;
 }

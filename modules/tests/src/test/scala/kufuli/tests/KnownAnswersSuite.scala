@@ -42,6 +42,15 @@ class KnownAnswersSuite extends munit.FunSuite:
     assertEquals(SHA256.digest(bytes("abc")).hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
   }
 
+  test("interop.MD5 of 'abc' is RFC 1321 A.5's digest, one-shot and fed in parts") {
+    assertEquals(interop.MD5.digest(bytes("abc")).hex, "900150983cd24fb0d6963f7d28e17f72")
+    val h = interop.MD5.hasher()
+    h.update(bytes("a"))
+    h.update(bytes("bc"))
+    assertEquals(h.digest.hex, "900150983cd24fb0d6963f7d28e17f72")
+    h.close()
+  }
+
   test("HMAC-SHA-256 admits RFC 4231 case 2's 4-byte key and gives its tag") {
     val tag = SecretKey.of(HMAC(SHA256))(bytes("Jefe")).map(_.tag(bytes("what do ya want for nothing?")))
     assertEquals(tag.map(t => hexOf(t.bytes.toSlice)), Right("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
@@ -55,7 +64,7 @@ class KnownAnswersSuite extends munit.FunSuite:
     )
   }
 
-  test("HKDF-Expand-Label lays out RFC 8446 7.1's HkdfLabel") {
+  test("HKDF-Expand-Label lays out RFC 9846 7.1's HkdfLabel") {
     assertEquals(hexOf(Probe.label("key", 16)), "001009746c733133206b657900")
   }
 

@@ -25,6 +25,7 @@ import scala.annotation.targetName
 import boilerplate.Bytes
 import boilerplate.Read
 import boilerplate.Slice
+import boilerplate.Write
 import boilerplate.codec
 
 // Owned values: immutable, owned by the value, read through `toSlice` without a copy. They sit over
@@ -135,6 +136,16 @@ object Nonce:
       val a = new Array[Byte](spec.nonceLength)
       r.fill(Slice.of(a))
       a
+
+  /** RFC 9846 5.3: the static IV XORed with the big-endian sequence number, written to `dst`. */
+  def xorInto(iv: Slice[Read], sequence: Long, dst: Slice[Write]): Unit =
+    require(iv.length >= 8 && dst.length >= iv.length, "xorInto bounds")
+    val _ = iv.copyInto(dst)
+    var i = 0 // scalafix:ok DisableSyntax.var; per-record hot path: eight iterations, no allocation
+    while i < 8 do // scalafix:ok DisableSyntax.while
+      val j = iv.length - 1 - i
+      dst(j) = (dst(j) ^ ((sequence >>> (8 * i)) & 0xff).toByte).toByte
+      i += 1
 end Nonce
 
 /** A KEM ciphertext for scheme `K`, its length checked at construction so decapsulation is total. */

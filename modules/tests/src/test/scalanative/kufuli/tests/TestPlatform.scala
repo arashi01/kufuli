@@ -24,3 +24,8 @@ package kufuli.tests
 object TestPlatform:
   /** The effect tier's blocking pool, as its threads are named here. */
   val blockingPool: Option[String => Boolean] = Some(_.contains("blocker"))
+
+  /** The families kufuli knows that this back end does not serve. aws-lc serves every family kufuli
+    * knows.
+    */
+  val absentFamilies: Set[String] = Set.empty[String]

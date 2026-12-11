@@ -24,3 +24,8 @@ package kufuli.tests
 object TestPlatform:
   /** Node runs every fibre on its one thread: no blocking pool. */
   val blockingPool: Option[String => Boolean] = None
+
+  /** The families kufuli knows that this back end does not serve. Node serves every family kufuli
+    * knows.
+    */
+  val absentFamilies: Set[String] = Set.empty[String]

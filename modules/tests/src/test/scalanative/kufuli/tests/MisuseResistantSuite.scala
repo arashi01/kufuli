@@ -20,53 +20,11 @@
  */
 package kufuli.tests
 
-import com.github.plokhotnyuk.jsoniter_scala.core.*
-
 import kufuli.*
-import kufuli.tests.support.*
 import kufuli.tests.wycheproof.*
 
-/** XChaCha20-Poly1305 and AES-256-GCM-SIV, which aws-lc alone serves, against Wycheproof both ways:
-  * encryption to the published ciphertext, and decryption to the published plaintext or a refusal.
-  */
+/** XChaCha20-Poly1305, which aws-lc alone serves, against Wycheproof both ways. */
 class MisuseResistantSuite extends munit.FunSuite:
-
-  private def vectors[A <: AeadAlgorithm](json: String, spec: AeadSpec[A])(using AEAD[A]): Unit =
-    val cases =
-      for
-        g <- readFromString[Js](json).field("testGroups").arr.toList
-        if g.field("keySize").int == spec.keyLength * 8 && g.field("ivSize").int == spec.nonceLength * 8 && g
-          .field("tagSize")
-          .int == spec.tagLength * 8
-        t <- g.field("tests").arr.toList
-        res = t.field("result").str
-        if res == "valid" || res == "invalid"
-      yield t
-    assert(cases.nonEmpty, "the corpus at this key and nonce size is empty")
-    val mismatches = cases.flatMap { t =>
-      val key = got(SecretKey.of(spec)(hex(t.field("key").str)))
-      val nonce = got(Nonce.parse(spec)(hex(t.field("iv").str)))
-      val aad = hex(t.field("aad").str)
-      val expected = t.field("ct").str + t.field("tag").str
-      val opened = key.decrypt(nonce, aad, hex(expected)).map(hexOf(_))
-      val tc = t.field("tcId").int
-      if t.field("result").str == "valid" then
-        List(
-          Option.when(opened != Right(t.field("msg").str))(s"tc$tc did not open to the published plaintext"),
-          Option.when(hexOf(key.encrypt(nonce, aad, hex(t.field("msg").str)).toSlice) != expected)(
-            s"tc$tc did not seal to the published ciphertext"
-          )
-        ).flatten
-      else Option.when(opened.isRight)(s"tc$tc opened a vector the corpus marks invalid").toList
-    }
-    assert(mismatches.isEmpty, s"${mismatches.size} mismatches: ${mismatches.take(6).mkString("; ")}")
-  end vectors
-
   test("XChaCha20-Poly1305 seals to and opens Wycheproof's vectors") {
-    vectors(Xchacha20Poly1305TestJson.json, XChaCha20Poly1305)
+    WycheproofRuns.sealsAndOpens(Xchacha20Poly1305TestJson.json, XChaCha20Poly1305)
   }
-
-  test("AES-256-GCM-SIV seals to and opens Wycheproof's vectors") {
-    vectors(AesGcmSivTestJson.json, AES256GCMSIV)
-  }
-end MisuseResistantSuite

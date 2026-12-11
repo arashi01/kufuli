@@ -51,6 +51,9 @@ private[kufuli] type PublicHandle = java.security.PublicKey
 private[kufuli] type PrivateHandle = java.security.PrivateKey
 private[kufuli] type SecretHandle = JcaSecret
 
+/** No page sealer off Scala Native, so no context to hand over. */
+private[kufuli] type PageHandle = Nothing
+
 /** A symmetric key's one JCA object, whose `destroy` wipes its array: JDK 25's `SecretKeySpec` has
   * no `destroy`. `getEncoded` returns a copy, as `SecretKeySpec` does, and refuses once destroyed,
   * so no provider is handed a wiped key. A provider's own copies - its key schedule - are the
@@ -69,10 +72,19 @@ final private[kufuli] class JcaSecret(bytes: Array[Byte], algorithm: String) ext
     gone = true
     java.util.Arrays.fill(bytes, 0.toByte)
   override def isDestroyed: Boolean = gone
+
+  /** A copy of its own under `name`, for a prepared context or a JCA name the key's use needs. */
+  def copy(name: String): JcaSecret = JcaSecret(getEncoded, name)
 end JcaSecret
 
 private[kufuli] object Platform:
   def fence(o: AnyRef): Unit = java.lang.ref.Reference.reachabilityFence(o)
+  // A prepared context's own key copy is destroyed by `close`, or by this Cleaner once the context is collected, as
+  // aws-lc frees its contexts.
+  private val cleaner: java.lang.ref.Cleaner = java.lang.ref.Cleaner.create().nn
+  def owned[E <: AnyRef](engine: E, own: JcaSecret): E =
+    val _ = cleaner.register(engine, () => own.destroy())
+    engine
   private def bestEffort(k: AnyRef): Unit = k match
     case d: Destroyable => scala.util.Try(d.destroy()).fold(_ => (), identity)
     case _              => ()
@@ -90,11 +102,13 @@ private[kufuli] object Platform:
     case DER.Alg.P256      => Some(jca.p256)
     case DER.Alg.P384      => Some(jca.p384)
     case DER.Alg.P521      => Some(jca.p521)
+    case DER.Alg.MLDSA44   => Some(jca.mldsa44)
     case DER.Alg.MLDSA65   => Some(jca.mldsa65)
+    case DER.Alg.MLDSA87   => Some(jca.mldsa87)
     case DER.Alg.MLKEM768  => Some(jca.mlkem768)
     case DER.Alg.MLKEM1024 => Some(jca.mlkem1024)
     case DER.Alg.RSA       => Some(jca.rsa)
-    case _                 => None
+    case DER.Alg.Secp256k1 => None // absent from the JDK
 end Platform
 
 private[kufuli] object jca:
@@ -146,7 +160,35 @@ private[kufuli] object jca:
       require(n == dst.length, "the sealed length is the plaintext's and the tag")
     private[kufuli] def decrypt(key: SecretHandle, nonce: Slice[Read], aad: Slice[Read], ciphertext: Slice[Read]): Option[Array[Byte]] =
       try Some(init(Cipher.DECRYPT_MODE, key, nonce, aad).doFinal(ciphertext.unsafeArray, ciphertext.unsafeOffset, ciphertext.length).nn)
-      catch case _: javax.crypto.AEADBadTagException => None
+      catch
+        case _: javax.crypto.AEADBadTagException => None
+    // One JCA Cipher per direction for the engine's life, initialised again per record, under the engine's own copy
+    // of the key, so the key's destroy leaves a prepared cipher working, as on aws-lc.
+    private[kufuli] def engine(key: SecretHandle): kufuli.Cipher.Engine =
+      val own = key.copy(key.getAlgorithm)
+      val enc = Cipher.getInstance(transformation).nn
+      val dec = Cipher.getInstance(transformation).nn
+      def ready(c: Cipher, mode: Int, nonce: Slice[Read], aad: Slice[Read]): Cipher =
+        c.init(mode, own, if gcm then GCMParameterSpec(128, nonce.toArray) else IvParameterSpec(nonce.toArray))
+        c.updateAAD(aad.unsafeArray, aad.unsafeOffset, aad.length)
+        c
+      val engine = new kufuli.Cipher.Engine:
+        private[kufuli] def encrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Int =
+          ready(enc, Cipher.ENCRYPT_MODE, nonce, aad).doFinal(src.unsafeArray,
+                                                              src.unsafeOffset,
+                                                              src.length,
+                                                              dst.unsafeArray,
+                                                              dst.unsafeOffset
+          )
+        private[kufuli] def decrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Option[Int] =
+          try
+            val plain = ready(dec, Cipher.DECRYPT_MODE, nonce, aad).doFinal(src.unsafeArray, src.unsafeOffset, src.length).nn
+            try Some(Slice.of(plain).copyInto(dst))
+            finally Slice.of(plain).wipe()
+          catch case _: javax.crypto.AEADBadTagException => None
+        def close(): Unit = own.destroy()
+      Platform.owned(engine, own)
+    end engine
 
   // SEC 1 3.2.2.1's public-key validation for a prime curve: coordinates in [0, p) and y^2 = x^3 + ax + b
   // (mod p). JDK 25's KeyFactory takes any coordinates at the SPKI door and checks them only at
@@ -240,7 +282,9 @@ private[kufuli] object jca:
   val p256: Family[P256] = Family("EC", curve("secp256r1"), DER.Alg.P256)
   val p384: Family[P384] = Family("EC", curve("secp384r1"), DER.Alg.P384)
   val p521: Family[P521] = Family("EC", curve("secp521r1"), DER.Alg.P521)
+  val mldsa44: Family[MLDSA44] = Family("ML-DSA-44", none, DER.Alg.MLDSA44)
   val mldsa65: Family[MLDSA65] = Family("ML-DSA-65", none, DER.Alg.MLDSA65)
+  val mldsa87: Family[MLDSA87] = Family("ML-DSA-87", none, DER.Alg.MLDSA87)
   val mlkem768: Family[MLKEM768] = Family("ML-KEM-768", none, DER.Alg.MLKEM768)
   val mlkem1024: Family[MLKEM1024] = Family("ML-KEM-1024", none, DER.Alg.MLKEM1024)
   val rsa: Family[RSA] = Family("RSA", (g, bits) => g.initialize(RSAKeyGenParameterSpec(bits, RSAKeyGenParameterSpec.F4)), DER.Alg.RSA)
@@ -374,6 +418,37 @@ private[kufuli] object jca:
       cipher(Cipher.ENCRYPT_MODE, key, scheme).doFinal(plaintext.toArray).nn
     private[kufuli] def decrypt(key: PrivateHandle, ciphertext: Slice[Read], scheme: RSAEncryption): Option[Array[Byte]] =
       scala.util.Try(cipher(Cipher.DECRYPT_MODE, key, scheme).doFinal(ciphertext.toArray).nn).toOption
+
+  // RFC 9001 5.4: the mask is the first 5 bytes of AES-ECB(hp, sample), or of ChaCha20(hp, counter = sample[0..4]
+  // little-endian, nonce = sample[4..16]) over 5 zero bytes. Prepared once per protector: AES/ECB initialised once;
+  // ChaCha20 one Cipher initialised again per sample in DECRYPT_MODE, the one mode in which JDK 25 lets a key and
+  // nonce repeat (`ChaCha20Cipher.java:552-553`) - a receiver unprotects samples a sender chose.
+  def headerProtection[A <: AeadAlgorithm](chacha: Boolean): HeaderProtection[A] = new HeaderProtection[A]:
+    private[kufuli] def engine(key: SecretHandle): HeaderProtector.Engine =
+      val own = key.copy(key.getAlgorithm)
+      val c = Cipher.getInstance(if chacha then "ChaCha20" else "AES/ECB/NoPadding").nn
+      if !chacha then c.init(Cipher.ENCRYPT_MODE, own)
+      val in = new Array[Byte](16)
+      val out = new Array[Byte](16)
+      val zeros = new Array[Byte](5)
+      val sampled = Slice.of(in)
+      val mask5 = Slice.of(out).take(5)
+      val engine = new HeaderProtector.Engine:
+        private[kufuli] def mask(sample: Slice[Read], dst: Slice[Write]): Unit =
+          val _ = sample.copyInto(sampled)
+          if chacha then
+            val counter = (in(0) & 0xff) | (in(1) & 0xff) << 8 | (in(2) & 0xff) << 16 | (in(3) & 0xff) << 24
+            c.init(Cipher.DECRYPT_MODE, own, javax.crypto.spec.ChaCha20ParameterSpec(java.util.Arrays.copyOfRange(in, 4, 16), counter))
+            val _ = c.doFinal(zeros, 0, 5, out, 0)
+          else
+            val _ = c.doFinal(in, 0, 16, out, 0)
+          val _ = mask5.copyInto(dst)
+        def close(): Unit =
+          own.destroy()
+          sampled.wipe()
+          Slice.of(out).wipe()
+      Platform.owned(engine, own)
+    end engine
 end jca
 
 // ---- the JVM capability table -----------------------------------------------------------------
@@ -385,6 +460,7 @@ private[kufuli] trait HashingPlatform:
   given sha384: Hashing[SHA384] = jca.hashing("SHA-384")
   given sha512: Hashing[SHA512] = jca.hashing("SHA-512")
   given sha3_256: Hashing[SHA3_256] = jca.hashing("SHA3-256")
+  given md5: Hashing[interop.MD5] = jca.hashing("MD5")
 private[kufuli] trait MacPlatform:
   given hmacSha1: MAC[SHA1] = jca.mac("HmacSHA1")
   given hmacSha256: MAC[SHA256] = jca.mac("HmacSHA256")
@@ -394,30 +470,43 @@ private[kufuli] trait AeadPlatform:
   given aes128gcm: AEAD[AES128GCM] = jca.aead("AES/GCM/NoPadding", gcm = true)
   given aes256gcm: AEAD[AES256GCM] = jca.aead("AES/GCM/NoPadding", gcm = true)
   given chacha: AEAD[ChaCha20Poly1305] = jca.aead("ChaCha20-Poly1305", gcm = false)
+private[kufuli] trait HeaderProtectionPlatform:
+  given aes128hp: HeaderProtection[AES128GCM] = jca.headerProtection(chacha = false)
+  given aes256hp: HeaderProtection[AES256GCM] = jca.headerProtection(chacha = false)
+  given chachaHp: HeaderProtection[ChaCha20Poly1305] = jca.headerProtection(chacha = true)
 private[kufuli] trait KeysPlatform:
   given ed25519: Keys[Ed25519] = jca.ed25519
   given x25519: Keys[X25519] = jca.x25519
   given p256: Keys[P256] = jca.p256
   given p384: Keys[P384] = jca.p384
   given p521: Keys[P521] = jca.p521
+  given mldsa44: Keys[MLDSA44] = jca.mldsa44
   given mldsa65: Keys[MLDSA65] = jca.mldsa65
+  given mldsa87: Keys[MLDSA87] = jca.mldsa87
   given mlkem768: Keys[MLKEM768] = jca.mlkem768
   given mlkem1024: Keys[MLKEM1024] = jca.mlkem1024
   given rsa: Keys[RSA] = jca.rsa
+end KeysPlatform
 private[kufuli] trait RawKeysPlatform:
   given ed25519Raw: RawKeys[Ed25519] = jca.RawFamily(jca.ed25519)
   given x25519Raw: RawKeys[X25519] = jca.RawFamily(jca.x25519)
+  given mldsa44Raw: RawKeys[MLDSA44] = jca.RawFamily(jca.mldsa44)
   given mldsa65Raw: RawKeys[MLDSA65] = jca.RawFamily(jca.mldsa65)
+  given mldsa87Raw: RawKeys[MLDSA87] = jca.RawFamily(jca.mldsa87)
   given mlkem768Raw: RawKeys[MLKEM768] = jca.RawFamily(jca.mlkem768)
   given mlkem1024Raw: RawKeys[MLKEM1024] = jca.RawFamily(jca.mlkem1024)
 // The JDK's API derives no public key from a private one.
 private[kufuli] trait DerivesPublicPlatform
 private[kufuli] trait SigningPlatform:
+  /** secp256k1 for the paths whose algorithm is data: the JDK has none. */
+  private[kufuli] def secp256k1: Option[Signing[Secp256k1]] = None
   given ed25519Signing: Signing[Ed25519] = jca.signing(_ => java.security.Signature.getInstance("Ed25519").nn, 0)
   given p256Signing: Signing[P256] = jca.ecdsa(32)
   given p384Signing: Signing[P384] = jca.ecdsa(48)
   given p521Signing: Signing[P521] = jca.ecdsa(66)
+  given mldsa44Signing: Signing[MLDSA44] = jca.signing(_ => java.security.Signature.getInstance("ML-DSA-44").nn, 0)
   given mldsa65Signing: Signing[MLDSA65] = jca.signing(_ => java.security.Signature.getInstance("ML-DSA-65").nn, 0)
+  given mldsa87Signing: Signing[MLDSA87] = jca.signing(_ => java.security.Signature.getInstance("ML-DSA-87").nn, 0)
   given rsaSigning: Signing[RSA] = jca.rsaSigning
 private[kufuli] trait AgreementPlatform:
   given x25519Agreement: Agreement[X25519] = jca.agreement("X25519")
@@ -436,3 +525,6 @@ private[kufuli] trait WrapPlatform:
   given aes128kw: Wrap[AES128KW] = jca.wrap("AES/KW/NoPadding")
 private[kufuli] trait RSACryptPlatform:
   given rsaCrypt: RSACrypt = jca.rsaCrypt
+// The page sealer is C over aws-lc: Scala Native only.
+private[kufuli] trait PageSealerPlatform
+private[kufuli] trait PageSealerTransfer

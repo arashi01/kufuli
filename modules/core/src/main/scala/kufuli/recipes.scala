@@ -114,3 +114,171 @@ object Keyring:
     def verify(data: Slice[Read], tag: Tag[HMAC[H]])(using MAC[H]): Either[SignatureRejected.type, Unit] =
       if ring.all.exists((_, k) => k.verify(data, tag).isRight) then Right(()) else Left(SignatureRejected)
 end Keyring
+
+/** HPKE (RFC 9180) base mode: seal to a reader's public key. Composed over the platform's X25519,
+  * HKDF-SHA256 and AEAD, the same on every back end. Opening needs only the Diffie-Hellman output,
+  * so a key a holder keeps opens too.
+  */
+object HPKE:
+  /** A ciphersuite: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and AEAD `A`. */
+  final class Suite[A <: AeadAlgorithm] private (private[kufuli] val aeadId: Int, private[kufuli] val aead: AeadSpec[A])
+  object Suite:
+    val X25519AES128GCM: Suite[AES128GCM] = new Suite(1, AES128GCM)
+    val X25519AES256GCM: Suite[AES256GCM] = new Suite(2, AES256GCM)
+    val X25519ChaCha20Poly1305: Suite[ChaCha20Poly1305] = new Suite(3, ChaCha20Poly1305)
+
+  /** The encapsulated key and the ciphertext a reader needs. */
+  final case class Sealed(enc: Bytes, ciphertext: Bytes) derives CanEqual
+
+  private val v1 = "HPKE-v1".getBytes("US-ASCII").nn
+  private def i2osp(v: Int, n: Int): Array[Byte] = Array.tabulate(n)(i => (v >>> (8 * (n - 1 - i))).toByte)
+  private def ascii(s: String): Array[Byte] = s.getBytes("US-ASCII").nn
+  private def labeledExtract(suite: Array[Byte], salt: Array[Byte], label: String, ikm: Array[Byte])(using k: KDF): Array[Byte] =
+    k.extract(SHA256, Slice.of(salt), Slice.of(v1 ++ suite ++ ascii(label) ++ ikm))
+  private def labeledExpand(suite: Array[Byte], prk: Array[Byte], label: String, info: Array[Byte], length: Int)(using
+    k: KDF): Array[Byte] =
+    k.expand(SHA256, Slice.of(prk), Slice.of(i2osp(length, 2) ++ v1 ++ suite ++ ascii(label) ++ info), length)
+  private def wipe(arrays: Array[Byte]*): Unit = arrays.foreach(a => Slice.of(a).wipe())
+
+  private def kemSuite = ascii("KEM") ++ i2osp(0x0020, 2)
+  private def sharedSecret(dh: Array[Byte], enc: Array[Byte], recipient: Array[Byte])(using KDF): Array[Byte] =
+    val prk = labeledExtract(kemSuite, Array.emptyByteArray, "eae_prk", dh)
+    try labeledExpand(kemSuite, prk, "shared_secret", enc ++ recipient, 32)
+    finally wipe(prk)
+
+  private def schedule[A <: AeadAlgorithm](suite: Suite[A], shared: Array[Byte], info: Slice[Read])(using KDF): (Array[Byte], Array[Byte]) =
+    val id = ascii("HPKE") ++ i2osp(0x0020, 2) ++ i2osp(0x0001, 2) ++ i2osp(suite.aeadId, 2)
+    val pskIdHash = labeledExtract(id, Array.emptyByteArray, "psk_id_hash", Array.emptyByteArray)
+    val infoHash = labeledExtract(id, Array.emptyByteArray, "info_hash", info.toArray)
+    val context = Array[Byte](0) ++ pskIdHash ++ infoHash
+    val secret = labeledExtract(id, shared, "secret", Array.emptyByteArray)
+    try
+      (labeledExpand(id, secret, "key", context, suite.aead.keyLength),
+       labeledExpand(id, secret, "base_nonce", context, suite.aead.nonceLength)
+      )
+    finally wipe(secret, shared)
+
+  /** The reader's side once the Diffie-Hellman output is in hand: whoever computed it. */
+  private[kufuli] def openWith[A <: AeadAlgorithm](
+    suite: Suite[A],
+    dh: Array[Byte],
+    recipient: Array[Byte],
+    box: Sealed,
+    info: Slice[Read],
+    aad: Slice[Read])(using
+    a: AEAD[A],
+    k: KDF
+  ): Either[AuthFailed.type, Slice[Write]] =
+    val (aeadKey, nonce) = schedule(suite, sharedSecret(dh, box.enc.toSlice.toArray, recipient), info)
+    val key = SecretKey.adopt[A](aeadKey)
+    try key.use(h => a.decrypt(h, Slice.of(nonce), aad, box.ciphertext.toSlice)).map(Slice.of(_)).toRight(AuthFailed)
+    finally
+      key.destroy(); wipe(dh)
+  end openWith
+
+  extension (h: HPKE.type)
+    /** Seal `plaintext` so that only the holder of `to`'s private key can open it. */
+    def seal[A <: AeadAlgorithm](suite: Suite[A], to: PublicKey[X25519], info: Slice[Read], aad: Slice[Read], plaintext: Slice[Read])(using
+      keys: Keys[X25519],
+      raw: RawKeys[X25519],
+      ag: Agreement[X25519],
+      a: AEAD[A],
+      k: KDF,
+      r: Random
+    ): Sealed =
+      // The ephemeral key is drawn from `Random`, so a test's seeded source reproduces a seal; its
+      // public half is X25519(sk, 9) (RFC 7748 6.1), which every back end computes.
+      val drawn = new Array[Byte](32)
+      r.fill(Slice.of(drawn))
+      val ephemeral =
+        try demand(PrivateKey.of(X25519)(Slice.of(drawn)))
+        finally Slice.of(drawn).wipe()
+      val basePoint = demand(PublicKey.parse(X25519)(Raw(Slice.of(Array[Byte](9) ++ new Array[Byte](31)))))
+      val encSecret = ephemeral.agree(basePoint)
+      val enc = encSecret.use(_.toArray)
+      encSecret.destroy()
+      val agreed = ephemeral.agree(to)
+      val dh = agreed.use(_.toArray)
+      agreed.destroy()
+      ephemeral.destroy()
+      val (aeadKey, nonce) = schedule(suite, sharedSecret(dh, enc, to.raw.toSlice.toArray), info)
+      wipe(dh)
+      val key = SecretKey.adopt[A](aeadKey)
+      try
+        Sealed(Bytes(enc),
+               Bytes.fill(plaintext.length + AEAD.tagLength)(dst => key.use(h => a.encrypt(h, Slice.of(nonce), aad, plaintext, dst)))
+        )
+      finally key.destroy()
+    end seal
+
+    /** Open with the reader's key pair (RFC 9180 Decap binds the recipient's public key). */
+    def open[A <: AeadAlgorithm](suite: Suite[A], recipient: KeyPair[X25519], box: Sealed, info: Slice[Read], aad: Slice[Read])(using
+      raw: RawKeys[X25519],
+      ag: Agreement[X25519],
+      a: AEAD[A],
+      k: KDF
+    ): Either[AuthFailed.type | InvalidKey, Slice[Write]] =
+      PublicKey.parse(X25519)(Raw(box.enc.toSlice)).left.map[AuthFailed.type | InvalidKey](identity).flatMap { ephemeral =>
+        val agreed = recipient.privateKey.agree(ephemeral)
+        val dh = agreed.use(_.toArray)
+        agreed.destroy()
+        openWith(suite, dh, recipient.publicKey.raw.toSlice.toArray, box, info, aad)
+      }
+  end extension
+end HPKE
+
+/** Two-party recovery of a root. The keeper's share is an HMAC key - drawn at random, or derived
+  * from the keeper's words with `kufuli.password.Argon2.deriveKey` - and the organisation's share
+  * 32 random bytes sealed to the organisation's key (HPKE). The root is wrapped (AES-256-KWP) under
+  * HKDF-Expand of HMAC(keeper share, organisation share || salt): HKDF-Extract with the keeper's
+  * share as its key (RFC 5869), so only both shares derive it. Who holds each share is the
+  * caller's.
+  */
+object Escrow:
+  /** What is stored beside the unit: the salt, the wrapped root, and the organisation's sealed
+    * share.
+    */
+  final case class Record(salt: Bytes, wrappedRoot: Bytes, organisationShare: HPKE.Sealed) derives CanEqual
+
+  private val info = "kufuli escrow v1".getBytes("US-ASCII").nn
+  private def kek(keeper: SecretKey[HMAC[SHA256]], organisation: Slice[Read], salt: Slice[Read])(using
+    m: MAC[SHA256],
+    k: KDF): SecretKey[AES256KWP] =
+    val ikm = organisation.toArray ++ salt.toArray
+    val prk = keeper.tag(Slice.of(ikm)).octets
+    try SecretKey.adopt(k.expand(SHA256, Slice.of(prk), Slice.of(info), 32))
+    finally
+      Slice.of(prk).wipe(); Slice.of(ikm).wipe()
+
+  extension (e: Escrow.type)
+    def split[A <: AeadAlgorithm](root: SecretKey[A], keeper: SecretKey[HMAC[SHA256]], organisation: PublicKey[X25519])(using
+      Keys[X25519],
+      RawKeys[X25519],
+      Agreement[X25519],
+      AEAD[ChaCha20Poly1305],
+      KDF,
+      MAC[SHA256],
+      Wrap[AES256KWP],
+      WrapSpec[AES256KWP],
+      Random
+    ): Record =
+      val share = Random.bytes(32).toArray
+      val salt = Random.bytes(32)
+      val wrapping = kek(keeper, Slice.of(share), salt.toSlice)
+      try
+        val wrapped = demand(wrapping.wrap(root)) // AES-KWP takes any length
+        Record(salt, wrapped, HPKE.seal(HPKE.Suite.X25519ChaCha20Poly1305, organisation, Slice.of(info), Slice.of(info), Slice.of(share)))
+      finally
+        wrapping.destroy(); Slice.of(share).wipe()
+    end split
+
+    def recover[A <: AeadAlgorithm](record: Record, keeper: SecretKey[HMAC[SHA256]], organisationShare: Slice[Read], as: AeadSpec[A])(using
+      KDF,
+      MAC[SHA256],
+      Wrap[AES256KWP]
+    ): Either[AuthFailed.type | InvalidKey, SecretKey[A]] =
+      val wrapping = kek(keeper, organisationShare, record.salt.toSlice)
+      try wrapping.unwrap(record.wrappedRoot.toSlice, as)
+      finally wrapping.destroy()
+  end extension
+end Escrow

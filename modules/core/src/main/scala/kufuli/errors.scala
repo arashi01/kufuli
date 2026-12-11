@@ -33,6 +33,9 @@ case object AuthFailed extends KufuliError("authentication failed")
 /** A signature or tag that does not verify. */
 case object SignatureRejected extends KufuliError("signature rejected")
 
+/** A record cipher's usage budget is spent: rekey. */
+case object BudgetExhausted extends KufuliError("AEAD usage budget exhausted")
+
 /** AES-KW (RFC 3394) takes whole 8-byte blocks; a key of another length needs AES-KWP. */
 case object NotWrappable extends KufuliError("key length not a multiple of 8: use AES-KWP")
 

@@ -73,6 +73,39 @@ private[kufuli] object shim:
     outLen: Ptr[CSize],
     max: CSize
   ): CInt = extern
+  def kufuli_aead_ctx_new(alg: CInt, key: Ptr[Byte], keyLen: CSize): Ptr[Byte] = extern
+  def kufuli_aead_ctx_seal(
+    ctx: Ptr[Byte],
+    out: Ptr[Byte],
+    outLen: Ptr[CSize],
+    max: CSize,
+    nonce: Ptr[Byte],
+    nonceLen: CSize,
+    in: Ptr[Byte],
+    inLen: CSize,
+    ad: Ptr[Byte],
+    adLen: CSize
+  ): CInt = extern
+  def kufuli_aead_ctx_open(
+    ctx: Ptr[Byte],
+    out: Ptr[Byte],
+    outLen: Ptr[CSize],
+    max: CSize,
+    nonce: Ptr[Byte],
+    nonceLen: CSize,
+    in: Ptr[Byte],
+    inLen: CSize,
+    ad: Ptr[Byte],
+    adLen: CSize
+  ): CInt = extern
+  def kufuli_aead_ctx_free(ctx: Ptr[Byte]): Unit = extern
+  def kufuli_hp_new(chacha: CInt, key: Ptr[Byte], keyLen: CSize): Ptr[Byte] = extern
+  def kufuli_hp_mask(hp: Ptr[Byte], sample: Ptr[Byte], mask: Ptr[Byte]): CInt = extern
+  def kufuli_hp_free(hp: Ptr[Byte]): Unit = extern
+  def kufuli_pages_new(key: Ptr[Byte], keyLen: CSize): Ptr[Byte] = extern
+  def kufuli_pages_free(p: Ptr[Byte]): Unit = extern
+  def kufuli_page_seal(p: Ptr[Byte], page: Ptr[Byte], size: CSize, ad: Ptr[Byte], adLen: CSize): CInt = extern
+  def kufuli_page_open(p: Ptr[Byte], page: Ptr[Byte], size: CSize, ad: Ptr[Byte], adLen: CSize): CInt = extern
   def kufuli_keygen(kind: CInt): Ptr[Byte] = extern
   def kufuli_rsa_keygen(bits: CInt): Ptr[Byte] = extern
   def kufuli_from_spki(der: Ptr[Byte], n: CSize): Ptr[Byte] = extern
@@ -144,6 +177,9 @@ private[kufuli] type PublicHandle = Ptr[Byte]
 private[kufuli] type PrivateHandle = Ptr[Byte]
 private[kufuli] type SecretHandle = Secret
 
+/** The page sealer's prepared context as the engine's C layer takes it (`kufuli_pages *`). */
+private[kufuli] type PageHandle = Ptr[Byte]
+
 private[kufuli] object Platform:
   private val cleaner = Cleaner.create()
   def fence(o: AnyRef): Unit = java.lang.ref.Reference.reachabilityFence(o)
@@ -167,11 +203,13 @@ private[kufuli] object Platform:
     case DER.Alg.P256      => Some(awslc.p256)
     case DER.Alg.P384      => Some(awslc.p384)
     case DER.Alg.P521      => Some(awslc.p521)
+    case DER.Alg.Secp256k1 => Some(awslc.secp256k1)
+    case DER.Alg.MLDSA44   => Some(awslc.mldsa44)
     case DER.Alg.MLDSA65   => Some(awslc.mldsa65)
+    case DER.Alg.MLDSA87   => Some(awslc.mldsa87)
     case DER.Alg.MLKEM768  => Some(awslc.mlkem768)
     case DER.Alg.MLKEM1024 => Some(awslc.mlkem1024)
     case DER.Alg.RSA       => Some(awslc.rsa)
-    case _                 => None
 end Platform
 
 private[kufuli] object awslc:
@@ -263,7 +301,59 @@ private[kufuli] object awslc:
       }
       if opened == 1 then Some(out.take((!n).toInt)) else None
     end decrypt
+    // One EVP_AEAD_CTX for the engine's life: the key schedule is computed once.
+    private[kufuli] def engine(key: SecretHandle): Cipher.Engine =
+      val ctx = Platform.own(made(keyed(key)((k, kl) => shim.kufuli_aead_ctx_new(alg, k, kl))), shim.kufuli_aead_ctx_free)
+      new Cipher.Engine:
+        private[kufuli] def encrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Int =
+          val n = stackalloc[CSize]()
+          ctx.use(c =>
+            ok(
+              shim.kufuli_aead_ctx_seal(c,
+                                        ptr(dst),
+                                        n,
+                                        dst.length.toCSize,
+                                        ptr(nonce),
+                                        nonce.length.toCSize,
+                                        ptr(src),
+                                        src.length.toCSize,
+                                        ptr(aad),
+                                        aad.length.toCSize
+              )
+            )
+          )
+          (!n).toInt
+        end encrypt
+        private[kufuli] def decrypt(dst: Slice[Write], src: Slice[Read], aad: Slice[Read], nonce: Slice[Read]): Option[Int] =
+          val n = stackalloc[CSize]()
+          val opened = ctx.use(c =>
+            shim.kufuli_aead_ctx_open(c,
+                                      ptr(dst),
+                                      n,
+                                      dst.length.toCSize,
+                                      ptr(nonce),
+                                      nonce.length.toCSize,
+                                      ptr(src),
+                                      src.length.toCSize,
+                                      ptr(aad),
+                                      aad.length.toCSize
+            )
+          )
+          if opened == 1 then Some((!n).toInt) else None
+        end decrypt
+        def close(): Unit = ctx.destroy()
+      end new
+    end engine
   end aead
+
+  // One context per protector: aws-lc's AES key schedule, or the ChaCha20 key, made once in C.
+  def headerProtection[A <: AeadAlgorithm](chacha: Boolean): HeaderProtection[A] = new HeaderProtection[A]:
+    private[kufuli] def engine(key: SecretHandle): HeaderProtector.Engine =
+      val hp = Platform.own(made(keyed(key)((k, kl) => shim.kufuli_hp_new(if chacha then 1 else 0, k, kl))), shim.kufuli_hp_free)
+      new HeaderProtector.Engine:
+        private[kufuli] def mask(sample: Slice[Read], dst: Slice[Write]): Unit =
+          hp.use(h => ok(shim.kufuli_hp_mask(h, ptr(sample), ptr(dst))))
+        def close(): Unit = hp.destroy()
 
   private def marshal(key: Ptr[Byte], priv: Boolean): Option[Array[Byte]] =
     val out = stackalloc[Ptr[Byte]]()
@@ -308,8 +398,11 @@ private[kufuli] object awslc:
   val x25519: Family[X25519] = Family(kind(2), DER.Alg.X25519)
   val p256: Family[P256] = Family(kind(3), DER.Alg.P256)
   val mldsa65: Family[MLDSA65] = Family(kind(4), DER.Alg.MLDSA65)
+  val secp256k1: Family[Secp256k1] = Family(kind(5), DER.Alg.Secp256k1)
   val p384: Family[P384] = Family(kind(6), DER.Alg.P384)
   val p521: Family[P521] = Family(kind(7), DER.Alg.P521)
+  val mldsa44: Family[MLDSA44] = Family(kind(8), DER.Alg.MLDSA44)
+  val mldsa87: Family[MLDSA87] = Family(kind(9), DER.Alg.MLDSA87)
   val mlkem768: Family[MLKEM768] = Family(kind(10), DER.Alg.MLKEM768)
   val mlkem1024: Family[MLKEM1024] = Family(kind(11), DER.Alg.MLKEM1024)
   val rsa: Family[RSA] = Family(bits => shim.kufuli_rsa_keygen(bits), DER.Alg.RSA)
@@ -437,6 +530,17 @@ private[kufuli] object awslc:
       else
         Slice.of(out).wipe()
         None
+
+  val pages: PageSealer.Engines = new PageSealer.Engines:
+    private[kufuli] def prepare(key: SecretHandle): PageSealer.Engine =
+      val ctx = Platform.own(made(keyed(key)((k, kl) => shim.kufuli_pages_new(k, kl))), shim.kufuli_pages_free)
+      new PageSealer.Engine:
+        private[kufuli] def seal(page: Slice[Write], identity: Slice[Read]): Unit =
+          ctx.use(c => ok(shim.kufuli_page_seal(c, ptr(page), page.length.toCSize, ptr(identity), identity.length.toCSize)))
+        private[kufuli] def open(page: Slice[Write], identity: Slice[Read]): Boolean =
+          ctx.use(c => shim.kufuli_page_open(c, ptr(page), page.length.toCSize, ptr(identity), identity.length.toCSize) == 1)
+        private[kufuli] def close(): Unit = ctx.destroy()
+        private[kufuli] def transfer(): PageHandle = ctx.take()
 end awslc
 
 // ---- the Scala Native capability table --------------------------------------------------------
@@ -448,6 +552,8 @@ private[kufuli] trait HashingPlatform:
   given sha384: Hashing[SHA384] = awslc.hashing(384, 48)
   given sha512: Hashing[SHA512] = awslc.hashing(512, 64)
   given sha3_256: Hashing[SHA3_256] = awslc.hashing(3256, 32)
+  given keccak256: Hashing[Keccak256] = awslc.hashing(9256, 32)
+  given md5: Hashing[interop.MD5] = awslc.hashing(5, 16)
 private[kufuli] trait MacPlatform:
   given hmacSha1: MAC[SHA1] = awslc.mac(1, 20)
   given hmacSha256: MAC[SHA256] = awslc.mac(256, 32)
@@ -459,20 +565,30 @@ private[kufuli] trait AeadPlatform:
   given chacha: AEAD[ChaCha20Poly1305] = awslc.aead(3)
   given xchacha: AEAD[XChaCha20Poly1305] = awslc.aead(4)
   given gcmSiv: AEAD[AES256GCMSIV] = awslc.aead(5)
+private[kufuli] trait HeaderProtectionPlatform:
+  given aes128hp: HeaderProtection[AES128GCM] = awslc.headerProtection(chacha = false)
+  given aes256hp: HeaderProtection[AES256GCM] = awslc.headerProtection(chacha = false)
+  given chachaHp: HeaderProtection[ChaCha20Poly1305] = awslc.headerProtection(chacha = true)
 private[kufuli] trait KeysPlatform:
   given ed25519: Keys[Ed25519] = awslc.ed25519
   given x25519: Keys[X25519] = awslc.x25519
   given p256: Keys[P256] = awslc.p256
   given p384: Keys[P384] = awslc.p384
   given p521: Keys[P521] = awslc.p521
+  given secp256k1: Keys[Secp256k1] = awslc.secp256k1
+  given mldsa44: Keys[MLDSA44] = awslc.mldsa44
   given mldsa65: Keys[MLDSA65] = awslc.mldsa65
+  given mldsa87: Keys[MLDSA87] = awslc.mldsa87
   given mlkem768: Keys[MLKEM768] = awslc.mlkem768
   given mlkem1024: Keys[MLKEM1024] = awslc.mlkem1024
   given rsa: Keys[RSA] = awslc.rsa
+end KeysPlatform
 private[kufuli] trait RawKeysPlatform:
   given ed25519Raw: RawKeys[Ed25519] = awslc.RawFamily(awslc.ed25519)
   given x25519Raw: RawKeys[X25519] = awslc.RawFamily(awslc.x25519)
+  given mldsa44Raw: RawKeys[MLDSA44] = awslc.RawFamily(awslc.mldsa44)
   given mldsa65Raw: RawKeys[MLDSA65] = awslc.RawFamily(awslc.mldsa65)
+  given mldsa87Raw: RawKeys[MLDSA87] = awslc.RawFamily(awslc.mldsa87)
   given mlkem768Raw: RawKeys[MLKEM768] = awslc.RawFamily(awslc.mlkem768)
   given mlkem1024Raw: RawKeys[MLKEM1024] = awslc.RawFamily(awslc.mlkem1024)
 private[kufuli] trait DerivesPublicPlatform:
@@ -481,22 +597,34 @@ private[kufuli] trait DerivesPublicPlatform:
   given p256Public: DerivesPublic[P256] = awslc.derives
   given p384Public: DerivesPublic[P384] = awslc.derives
   given p521Public: DerivesPublic[P521] = awslc.derives
+  given secp256k1Public: DerivesPublic[Secp256k1] = awslc.derives
+  given mldsa44Public: DerivesPublic[MLDSA44] = awslc.derives
   given mldsa65Public: DerivesPublic[MLDSA65] = awslc.derives
+  given mldsa87Public: DerivesPublic[MLDSA87] = awslc.derives
   given mlkem768Public: DerivesPublic[MLKEM768] = awslc.derives
   given mlkem1024Public: DerivesPublic[MLKEM1024] = awslc.derives
   given rsaPublic: DerivesPublic[RSA] = awslc.derives
+end DerivesPublicPlatform
 private[kufuli] trait SigningPlatform:
   given ed25519Signing: Signing[Ed25519] = awslc.signing(64, 0)
   given p256Signing: Signing[P256] = awslc.signing(80, 32)
   given p384Signing: Signing[P384] = awslc.signing(112, 48)
   given p521Signing: Signing[P521] = awslc.signing(144, 66)
+  given secp256k1Signing: Signing[Secp256k1] = awslc.signing(80, 32)
+
+  /** secp256k1 for the paths whose algorithm is data. */
+  private[kufuli] def secp256k1: Option[Signing[Secp256k1]] = Some(secp256k1Signing)
+  given mldsa44Signing: Signing[MLDSA44] = awslc.signing(2420, 0)
   given mldsa65Signing: Signing[MLDSA65] = awslc.signing(3309, 0)
+  given mldsa87Signing: Signing[MLDSA87] = awslc.signing(4627, 0)
   given rsaSigning: Signing[RSA] = awslc.rsaSigning
+end SigningPlatform
 private[kufuli] trait AgreementPlatform:
   given x25519Agreement: Agreement[X25519] = awslc.agreement(32)
   given p256Agreement: Agreement[P256] = awslc.agreement(32)
   given p384Agreement: Agreement[P384] = awslc.agreement(48)
   given p521Agreement: Agreement[P521] = awslc.agreement(66)
+  given secp256k1Agreement: Agreement[Secp256k1] = awslc.agreement(32)
 private[kufuli] trait KemPlatform:
   given mlkem768Kem: KEM[MLKEM768] = awslc.kem(1088)
   given mlkem1024Kem: KEM[MLKEM1024] = awslc.kem(1568)
@@ -509,3 +637,12 @@ private[kufuli] trait WrapPlatform:
   given aes128kw: Wrap[AES128KW] = awslc.wrap(0)
 private[kufuli] trait RSACryptPlatform:
   given rsaCrypt: RSACrypt = awslc.rsaCrypt
+private[kufuli] trait PageSealerPlatform:
+  given pageSealers: PageSealer.Engines = awslc.pages
+private[kufuli] trait PageSealerTransfer:
+  extension (sealer: PageSealer)
+    /** Hands the prepared context to the engine's C layer (`kufuli_pages.h`), which owns and frees
+      * it from here (`kufuli_pages_free`); this sealer refuses every later use. Raised while a seal
+      * or open is in flight on another thread.
+      */
+    def transfer(): Ptr[Byte] = sealer.engine.transfer()

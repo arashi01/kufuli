@@ -74,9 +74,22 @@ trait AEAD[A <: AeadAlgorithm]:
     */
   private[kufuli] def encrypt(key: SecretHandle, nonce: Slice[Read], aad: Slice[Read], plaintext: Slice[Read], dst: Slice[Write]): Unit
   private[kufuli] def decrypt(key: SecretHandle, nonce: Slice[Read], aad: Slice[Read], ciphertext: Slice[Read]): Option[Array[Byte]]
+
+  /** The record tier's engine: one prepared context for the key. */
+  private[kufuli] def engine(key: SecretHandle): Cipher.Engine
 object AEAD extends AeadPlatform:
   /** Every AEAD kufuli serves has a 16-byte tag. */
   private[kufuli] val tagLength = 16
+
+/** QUIC header protection (RFC 9001 5.4) under a key of the packet AEAD's algorithm, the "quic hp"
+  * key: AES-ECB of the 16-byte sample for the AES suites; for ChaCha20-Poly1305, the ChaCha20
+  * keystream at the sample's counter (its first 4 bytes, little-endian) and nonce (its last 12).
+  */
+@implicitNotFound("QUIC header protection for ${A} is not provided by this kufuli back end")
+trait HeaderProtection[A <: AeadAlgorithm]:
+  /** The platform's prepared context for one key: its key schedule made once. */
+  private[kufuli] def engine(key: SecretHandle): HeaderProtector.Engine
+object HeaderProtection extends HeaderProtectionPlatform
 
 @implicitNotFound("key generation and encodings for ${A} are not provided by this kufuli back end")
 trait Keys[A <: Algorithm]:

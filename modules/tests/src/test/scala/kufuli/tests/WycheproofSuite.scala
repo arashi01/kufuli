@@ -29,17 +29,82 @@ import kufuli.*
 import kufuli.tests.support.*
 import kufuli.tests.wycheproof.*
 
-class WycheproofSuite extends munit.FunSuite:
-
-  private def hb(s: String): Array[Byte] =
+/** Wycheproof's corpora run through kufuli's doors, shared by the suites of every row. */
+private[tests] object WycheproofRuns:
+  def hb(s: String): Array[Byte] =
     if s.isEmpty then Array.emptyByteArray else s.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray
 
-  private def hx(b: Array[Byte]): String = b.map(x => f"${x & 0xff}%02x").mkString
+  def hx(b: Array[Byte]): String = b.map(x => f"${x & 0xff}%02x").mkString
 
-  private def parse(json: String): Js = readFromString[Js](json)
+  def parse(json: String): Js = readFromString[Js](json)
 
-  private def report(rs: List[String], what: String): Unit =
+  def report(rs: List[String], what: String): Unit =
     assert(rs.isEmpty, s"$what: ${rs.size} mismatches: ${rs.take(6).mkString("; ")}")
+
+  def runVerify(json: String, key: Js => String, verify: (String, String, String) => Boolean): Int = runVerify(json, key, verify, _ => true)
+
+  /** Every valid or invalid case `admit` takes: a valid signature verifies under the group's key,
+    * and an invalid one is refused, at a door or by `verify`, as the corpus expects.
+    */
+  def runVerify(json: String, key: Js => String, verify: (String, String, String) => Boolean, admit: Js => Boolean): Int =
+    val cases =
+      for
+        g <- parse(json).field("testGroups").arr.toList
+        material = key(g)
+        t <- g.field("tests").arr.toList
+        res = t.field("result").str
+        if (res == "valid" || res == "invalid") && admit(t)
+      yield (material, t.field("msg").str, t.field("sig").str, res, t.field("tcId").int)
+    assert(cases.nonEmpty, "wycheproof verify corpus is empty")
+    report(
+      cases.flatMap((material, msg, sig, res, tc) =>
+        val accepted = verify(material, msg, sig)
+        Option.when(accepted != (res == "valid"))(s"tc$tc expected=$res accepted=$accepted")
+      ),
+      "verify"
+    )
+    cases.size
+  end runVerify
+
+  /** Each case at the spec's key, nonce and tag sizes, both ways: a valid one opens to its
+    * plaintext and seals to its ciphertext, and an invalid one does not open.
+    */
+  def sealsAndOpens[A <: AeadAlgorithm](json: String, spec: AeadSpec[A])(using AEAD[A]): Unit =
+    val cases =
+      for
+        g <- parse(json).field("testGroups").arr.toList
+        if g.field("keySize").int == spec.keyLength * 8 && g.field("ivSize").int == spec.nonceLength * 8 && g
+          .field("tagSize")
+          .int == spec.tagLength * 8
+        t <- g.field("tests").arr.toList
+        res = t.field("result").str
+        if res == "valid" || res == "invalid"
+      yield t
+    assert(cases.nonEmpty, "the corpus at this key and nonce size is empty")
+    report(
+      cases.flatMap { t =>
+        val key = got(SecretKey.of(spec)(hex(t.field("key").str)))
+        val nonce = got(Nonce.parse(spec)(hex(t.field("iv").str)))
+        val aad = hex(t.field("aad").str)
+        val expected = t.field("ct").str + t.field("tag").str
+        val opened = key.decrypt(nonce, aad, hex(expected)).map(hexOf(_))
+        val tc = t.field("tcId").int
+        if t.field("result").str == "valid" then
+          List(
+            Option.when(opened != Right(t.field("msg").str))(s"tc$tc did not open to the published plaintext"),
+            Option.when(hexOf(key.encrypt(nonce, aad, hex(t.field("msg").str)).toSlice) != expected)(
+              s"tc$tc did not seal to the published ciphertext"
+            )
+          ).flatten
+        else Option.when(opened.isRight)(s"tc$tc opened a vector the corpus marks invalid").toList
+      },
+      "aead"
+    )
+  end sealsAndOpens
+end WycheproofRuns
+
+class WycheproofSuite extends munit.FunSuite:
+  import WycheproofRuns.*
 
   // FIPS 203 KeyGen and Decaps against the published (seed, ek, c, K) quadruples. Every `invalid` case
   // in this corpus is a seed or ciphertext length violation, which kufuli refuses at its typed doors.
@@ -67,25 +132,6 @@ class WycheproofSuite extends munit.FunSuite:
       "ml-kem"
     )
   end runMlKem
-
-  private def runVerify(json: String, key: Js => String, verify: (String, String, String) => Boolean): Unit =
-    val cases =
-      for
-        g <- parse(json).field("testGroups").arr.toList
-        material = key(g)
-        t <- g.field("tests").arr.toList
-        res = t.field("result").str
-        if res == "valid" || res == "invalid"
-      yield (material, t.field("msg").str, t.field("sig").str, res, t.field("tcId").int)
-    assert(cases.nonEmpty, "wycheproof verify corpus is empty")
-    report(
-      cases.flatMap((material, msg, sig, res, tc) =>
-        val accepted = verify(material, msg, sig)
-        Option.when(accepted != (res == "valid"))(s"tc$tc expected=$res accepted=$accepted")
-      ),
-      "verify"
-    )
-  end runVerify
 
   private def openAead[A <: AeadAlgorithm](spec: AeadSpec[A], k: Array[Byte], iv: Array[Byte], aad: Array[Byte], ctTag: Array[Byte])(using
     AEAD[A]
@@ -122,6 +168,65 @@ class WycheproofSuite extends munit.FunSuite:
     )
   end runAead
 
+  // A valid case whose payload is an AES-128 or AES-256 key unwraps to a key that wraps back to the published
+  // ciphertext; every invalid ciphertext is refused as AuthFailed, whichever key it is unwrapped as.
+  private def runWrap[W <: WrapAlgorithm](json: String, spec: WrapSpec[W])(using Wrap[W]): Int =
+    given WrapSpec[W] = spec
+    val cases =
+      for
+        g <- parse(json).field("testGroups").arr.toList
+        if g.field("keySize").int == spec.keyLength * 8
+        t <- g.field("tests").arr.toList
+        res = t.field("result").str
+        if res == "invalid" || (res == "valid" && Set(16, 32).contains(t.field("msg").str.length / 2))
+      yield t
+    assert(cases.nonEmpty, s"wycheproof wrap corpus has no case for $spec")
+    report(
+      cases.flatMap { t =>
+        val kek = got(SecretKey.of(spec)(hex(t.field("key").str)))
+        val ct = t.field("ct").str
+        val tc = t.field("tcId").int
+        if t.field("result").str == "valid" then
+          val rewrapped =
+            if t.field("msg").str.length == 32 then kek.unwrap(hex(ct), AES128GCM).flatMap(k => kek.wrap(k))
+            else kek.unwrap(hex(ct), AES256GCM).flatMap(k => kek.wrap(k))
+          Option.when(rewrapped.map(b => hexOf(b.toSlice)) != Right(ct))(s"tc$tc did not unwrap and wrap back to the published ciphertext")
+        else
+          val as128 = kek.unwrap(hex(ct), AES128GCM).map(_ => ())
+          val as256 = kek.unwrap(hex(ct), AES256GCM).map(_ => ())
+          Option.when(as128 != Left(AuthFailed) || as256 != Left(AuthFailed))(s"tc$tc was not refused as AuthFailed: $as128, $as256")
+      },
+      "wrap"
+    )
+    cases.size
+  end runWrap
+
+  private def ecdsaP1363[C <: Curve](json: String, curve: CurveSpec[C])(using Keys[C], Signing[C]): Int =
+    given CurveSpec[C] = curve
+    runVerify(
+      json,
+      g => g.field("publicKeyDer").str,
+      (spki, msg, sig) =>
+        (for
+          k <- PublicKey.parse(curve)(SPKI(Slice.of(hb(spki)))).toOption
+          s <- Signature.parse(curve)(Slice.of(hb(sig))).toOption
+        yield k.verify(Slice.of(hb(msg)), s).isRight).getOrElse(false)
+    )
+
+  // kufuli signs and verifies under ML-DSA's empty context (FIPS 204 5.2), so the cases that carry a context are
+  // outside what it can express.
+  private def mlDsa[M <: SignatureAlgorithm](json: String, spec: MLDSASpec[M])(using RawKeys[M], Signing[M], Scheme.Default[M]): Int =
+    runVerify(
+      json,
+      g => g.field("publicKey").str,
+      (pk, msg, sig) =>
+        (for
+          k <- PublicKey.parse(spec)(Raw(Slice.of(hb(pk)))).toOption
+          s <- Signature.parse(spec)(Slice.of(hb(sig))).toOption
+        yield k.verify(Slice.of(hb(msg)), s).isRight).getOrElse(false),
+      t => t.field("ctx").str.isEmpty
+    )
+
   test("Wycheproof AES-GCM: decrypt/verify (auth-bypass) corpus, 96-bit nonce") {
     runAead(
       AesGcmTestJson.json,
@@ -134,18 +239,25 @@ class WycheproofSuite extends munit.FunSuite:
     runAead(Chacha20Poly1305TestJson.json, (_, k, iv, aad, ctTag) => openAead(ChaCha20Poly1305, k, iv, aad, ctTag))
   }
 
+  test("Wycheproof AES-KW and AES-KWP: a key unwraps and wraps back to the corpus, and every invalid ciphertext is AuthFailed") {
+    assertEquals(runWrap(AesWrapTestJson.json, AES128KW), 37)
+    assertEquals(runWrap(AesWrapTestJson.json, AES256KW), 62)
+    assertEquals(runWrap(AesKwpTestJson.json, AES128KWP), 56)
+    assertEquals(runWrap(AesKwpTestJson.json, AES256KWP), 75)
+  }
+
   // The group's SPKI is the key's form at the door; an invalid case whose key or signature a door
   // refuses is a rejection, as the corpus expects.
-  test("Wycheproof ECDSA secp256r1 p1363 (raw r||s): verify corpus") {
-    runVerify(
-      EcdsaSecp256r1Sha256P1363TestJson.json,
-      g => g.field("publicKeyDer").str,
-      (spki, msg, sig) =>
-        (for
-          k <- PublicKey.parse(P256)(SPKI(Slice.of(hb(spki)))).toOption
-          s <- Signature.parse(P256)(Slice.of(hb(sig))).toOption
-        yield k.verify(Slice.of(hb(msg)), s).isRight).getOrElse(false)
-    )
+  test("Wycheproof ECDSA P-256, P-384 and P-521 in P1363 form (raw r||s): verify corpora") {
+    assert(ecdsaP1363(EcdsaSecp256r1Sha256P1363TestJson.json, P256) > 100)
+    assert(ecdsaP1363(EcdsaSecp384r1Sha384P1363TestJson.json, P384) > 100)
+    assert(ecdsaP1363(EcdsaSecp521r1Sha512P1363TestJson.json, P521) > 100)
+  }
+
+  test("Wycheproof ML-DSA-44, ML-DSA-65 and ML-DSA-87: verify corpora under the empty context") {
+    assert(mlDsa(Mldsa44VerifyTestJson.json, MLDSA44) > 100)
+    assert(mlDsa(Mldsa65VerifyTestJson.json, MLDSA65) > 100)
+    assert(mlDsa(Mldsa87VerifyTestJson.json, MLDSA87) > 100)
   }
 
   test("Wycheproof ML-KEM-768/1024: FIPS 203 KeyGen and Decaps over the published seeds") {

@@ -74,6 +74,16 @@ object SecretKey:
       SealedBox.seal(k, None, plaintext, aad)
     def open(box: SealedBox[A], aad: Slice[Read])(using AEAD[A], AeadSpec[A]): Either[AuthFailed.type, Slice[Write]] =
       SealedBox.open(k, box, aad)
+
+    /** The record tier's header protection (RFC 9001 5.4), prepared: this key is the packet
+      * protection's "quic hp" key, and each packet's mask comes from the returned protector.
+      */
+    def headerProtector()(using h: HeaderProtection[A]): HeaderProtector[A] = HeaderProtector.of(k.use(h.engine))
+
+    /** The record tier: a prepared, single-fibre engine under the algorithm's usage limits. */
+    def cipher()(using a: AEAD[A], spec: AeadSpec[A]): Cipher[A] = k.cipher(spec.limits)
+    def cipher(limits: AeadLimits)(using a: AEAD[A], spec: AeadSpec[A]): Cipher[A] =
+      Cipher.budgeted(k.use(a.engine), spec, limits)
   end extension
 
   extension [H <: HashAlgorithm](k: SecretKey[HMAC[H]])
@@ -98,12 +108,16 @@ object SecretKey:
 
     def unwrap[A <: AeadAlgorithm](wrapped: Slice[Read], as: AeadSpec[A])(using
       w: Wrap[W]): Either[AuthFailed.type | InvalidKey, SecretKey[A]] =
-      kek.use(k => w.unwrap(k, wrapped)).toRight[AuthFailed.type | InvalidKey](AuthFailed).flatMap { bytes =>
-        if bytes.length == as.keyLength then Right(SecretKey.adopt[A](bytes))
-        else
-          Slice.of(bytes).wipe()
-          Left(InvalidKey.WrongLength(as.keyLength, bytes.length))
-      }
+      // A length RFC 3394 and 5649 do not admit is refused here, alike on every platform: node:crypto's wrap cipher
+      // unwraps an empty input to nothing.
+      if wrapped.length < 16 || wrapped.length % 8 != 0 then Left(AuthFailed)
+      else
+        kek.use(k => w.unwrap(k, wrapped)).toRight[AuthFailed.type | InvalidKey](AuthFailed).flatMap { bytes =>
+          if bytes.length == as.keyLength then Right(SecretKey.adopt[A](bytes))
+          else
+            Slice.of(bytes).wipe()
+            Left(InvalidKey.WrongLength(as.keyLength, bytes.length))
+        }
   end extension
 end SecretKey
 

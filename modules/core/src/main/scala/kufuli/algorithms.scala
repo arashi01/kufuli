@@ -145,22 +145,32 @@ type SHA2 = SHA256 | SHA384 | SHA512
 
 // ---- AEAD -------------------------------------------------------------------------------------
 
-sealed abstract class AeadSpec[A <: AeadAlgorithm](val keyLength: Int, val nonceLength: Int, val tagLength: Int)
+/** Per-key AEAD usage limits, the forgery budget included (RFC 9001 6.6). */
+final case class AeadLimits private (encryptions: Long, bytes: Long, decryptFailures: Long) derives CanEqual
+object AeadLimits:
+  /** Limits a deployment chooses; a limit that is not positive is a programmer error. */
+  def of(encryptions: Long, bytes: Long, decryptFailures: Long): AeadLimits =
+    require(encryptions > 0 && bytes > 0 && decryptFailures > 0, "AEAD limits must be positive")
+    new AeadLimits(encryptions, bytes, decryptFailures)
+  val default: AeadLimits = of(1L << 32, 1L << 50, 1L << 36)
+  val chaCha: AeadLimits = of(1L << 62, 1L << 62, 1L << 36)
+
+sealed abstract class AeadSpec[A <: AeadAlgorithm](val keyLength: Int, val nonceLength: Int, val tagLength: Int, val limits: AeadLimits)
 
 sealed trait AES128GCM extends AeadAlgorithm
-case object AES128GCM extends AeadSpec[AES128GCM](16, 12, 16), AES128GCM
+case object AES128GCM extends AeadSpec[AES128GCM](16, 12, 16, AeadLimits.default), AES128GCM
 sealed trait AES256GCM extends AeadAlgorithm
-case object AES256GCM extends AeadSpec[AES256GCM](32, 12, 16), AES256GCM
+case object AES256GCM extends AeadSpec[AES256GCM](32, 12, 16, AeadLimits.default), AES256GCM
 sealed trait ChaCha20Poly1305 extends AeadAlgorithm
-case object ChaCha20Poly1305 extends AeadSpec[ChaCha20Poly1305](32, 12, 16), ChaCha20Poly1305
+case object ChaCha20Poly1305 extends AeadSpec[ChaCha20Poly1305](32, 12, 16, AeadLimits.chaCha), ChaCha20Poly1305
 
 /** 192-bit nonces: safe to draw at random for any realistic volume. */
 sealed trait XChaCha20Poly1305 extends AeadAlgorithm
-case object XChaCha20Poly1305 extends AeadSpec[XChaCha20Poly1305](32, 24, 16), XChaCha20Poly1305
+case object XChaCha20Poly1305 extends AeadSpec[XChaCha20Poly1305](32, 24, 16, AeadLimits.chaCha), XChaCha20Poly1305
 
 /** Nonce-misuse resistant (RFC 8452). */
 sealed trait AES256GCMSIV extends AeadAlgorithm
-case object AES256GCMSIV extends AeadSpec[AES256GCMSIV](32, 12, 16), AES256GCMSIV
+case object AES256GCMSIV extends AeadSpec[AES256GCMSIV](32, 12, 16, AeadLimits.default), AES256GCMSIV
 
 object AeadSpec:
   extension [A <: AeadAlgorithm](spec: AeadSpec[A])

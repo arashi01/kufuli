@@ -60,10 +60,16 @@ object PRK:
     def use[A](f: Slice[Read]^ => A): A = Secret.use(p)(f)
     @targetName("destroyPrk")
     def destroy(): Unit = Secret.destroy(p)()
+  extension (door: PRK.type)
+    /** A secret a protocol hands over as bytes - a TLS or QUIC traffic secret from the platform's TLS library, an
+      * exporter's output - as the key HKDF-Expand-Label derives from; its length is the hash's.
+      */
+    def of(hash: HashSpec[? <: SHA2])(bytes: Slice[Read]): Either[InvalidKey, PRK] =
+      if bytes.length == hash.length then Right(adopt(bytes.toArray)) else Left(InvalidKey.WrongLength(hash.length, bytes.length))
 end PRK
 
 /** HKDF (RFC 5869) with Extract and Expand apart, as the TLS and QUIC schedules need, and Expand-Label
-  * (RFC 8446 7.1) owned here so its layout is written once.
+  * (RFC 9846 7.1) owned here so its layout is written once.
   */
 object HKDF:
   extension (h: HKDF.type)
@@ -77,9 +83,9 @@ object HKDF:
       HKDF.expand(hash, prk, HKDF.label(label, context, length), length)
 
   private[kufuli] def label(label: String, context: Slice[Read], length: Int): Slice[Read] =
-    // RFC 8446 7.1's labels are ASCII, and one character outside it would be written as '?', so two
+    // RFC 9846 7.1's labels are ASCII, and one character outside it would be written as '?', so two
     // labels would derive one key; labels are protocols' constants, so it is a programmer error.
-    require(label.forall(_ < 0x80), "an HKDF label is ASCII (RFC 8446 7.1)")
+    require(label.forall(_ < 0x80), "an HKDF label is ASCII (RFC 9846 7.1)")
     val full = ("tls13 " + label).getBytes("US-ASCII").nn
     require(full.length <= 255 && context.length <= 255, "expand-label bounds")
     val out = new Array[Byte](4 + full.length + context.length)

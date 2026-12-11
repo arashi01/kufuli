@@ -47,6 +47,22 @@ under its primary key and opens a box any key it holds sealed, so rotation is a 
 val ring = Keyring.of(KeyId(1) -> key2025).flatMap(_.rotated(KeyId(2) -> key2026))
 ```
 
+## Sealing to a named reader
+
+HPKE (RFC 9180, base mode) seals to the holder of an X25519 public key:
+
+```scala
+val box = HPKE.seal(HPKE.Suite.X25519ChaCha20Poly1305, reader, info, aad, Slice.of(message))
+HPKE.open(HPKE.Suite.X25519ChaCha20Poly1305, readerPair, box, info, aad)   // Either[AuthFailed.type | InvalidKey, ...]
+```
+
+## Recovering a root from two shares
+
+`Escrow.split(root, keeper, organisation)` wraps a root under a key only two shares derive together: the keeper's, an
+HMAC key drawn at random or derived from the keeper's words with `Argon2.deriveKey`, and the organisation's, sealed to
+the organisation's X25519 key. `Escrow.recover(record, keeper, organisationShare, AES256GCM)` gives the root back, and
+either share alone is `AuthFailed`.
+
 ## Signing and verifying
 
 ```scala
@@ -59,6 +75,27 @@ RSA names its size and its padding: `RSA.generate(RSA.bits(3072))`,
 `key.sign(data, Scheme.RSAPSS(SHA256))`. Keys enter through doors named by the format in hand -
 `PublicKey.parse(P256)(spki)`, `PublicKey.parse(Ed25519)(raw)`, `PrivateKey.parse(RSA)(pkcs8)`, and
 `PrivateKey.of(Ed25519)(seed)` for a key a seed determines.
+
+## Running a record protocol
+
+A record cipher is one prepared context per key, with the nonce explicit both ways and the key's usage limits counted:
+
+```scala
+val cipher = key.cipher()                                  // key.cipher(AeadLimits.of(...)) to set the limits
+Nonce.xorInto(iv, sequence, nonce)                         // RFC 9846 5.3
+cipher.encrypt(out, record, header, nonce)                 // Either[BudgetExhausted.type, Int]
+```
+
+A record that repeats the previous record's nonce is refused on every platform. QUIC's header protection is prepared
+once per key, `hpKey.headerProtector()`, and a traffic secret handed over by a TLS library enters as
+`PRK.of(SHA256)(secret)`.
+
+## Sealing database pages from C
+
+On Scala Native, `PageSealer.prepare(key)` seals pages in place with XChaCha20-Poly1305 under a fresh nonce each,
+reserving 40 bytes at each page's end, and `transfer()` hands the prepared context to an engine's C layer, which
+calls `kufuli_page_seal`, `kufuli_page_open` and `kufuli_pages_free` from `kufuli_pages.h` with no managed code per
+page. `PageSealer.transient()` seals temporary files under a key that is never stored.
 
 ## Running in cats-effect
 
@@ -74,6 +111,12 @@ for
   _    <- pair.publicKey.verify(Slice.of(message), sig)   // Eff[SignatureRejected.type, Unit]
 yield ()
 ```
+
+What a back end holds - a record cipher, a header protector, a page sealer, a hasher - is an `EffResource` there.
+`SHA256.digest(next, progress)` digests a source of any length chunk by chunk, reporting the bytes read, and stops
+between chunks when its fibre is cancelled. A key held where the program cannot read it - a hardware token, a cloud
+KMS - enters as a holder: `HeldSigning`, `HeldAgreement`, `HeldDecryption` or `Sealing`, each typed by its own error,
+and `HeldSigning.local` and `HeldAgreement.local` serve a key kufuli holds.
 
 ## Issuing and checking JWTs
 
@@ -116,11 +159,13 @@ yield outcome match
 | Capability                                                     | JVM | Node | Native |
 | -------------------------------------------------------------- | :-: | :--: | :----: |
 | AES-GCM, ChaCha20-Poly1305, HMAC, HKDF, PBKDF2, AES-KW/KWP     | yes | yes  |  yes   |
-| SHA-2, SHA3-256                                                | yes | yes  |  yes   |
+| SHA-2, SHA3-256, MD5 (`interop.MD5`)                           | yes | yes  |  yes   |
 | Ed25519, X25519, ECDSA and ECDH on P-256/384/521, RSA          | yes | yes  |  yes   |
-| ML-DSA-65, ML-KEM-768/1024                                     | yes | yes  |  yes   |
+| ML-DSA-44/65/87, ML-KEM-768/1024, HPKE                         | yes | yes  |  yes   |
+| Record ciphers and QUIC header protection                      | yes | yes  |  yes   |
+| ECDSA and ECDH on secp256k1, Keccak-256, AES-256-GCM-SIV       | no  | yes  |  yes   |
 | A public key derived from its private key                      | no  | yes  |  yes   |
-| XChaCha20-Poly1305, AES-256-GCM-SIV                            | no  |  no  |  yes   |
+| XChaCha20-Poly1305, the page sealer                            | no  |  no  |  yes   |
 | Argon2id                                                       | yes | yes  |  yes   |
 
 ## Requirements
