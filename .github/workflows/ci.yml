@@ -190,6 +190,23 @@ jobs:
             exit 1
           fi
           echo "OK: aws-lc dialect symbols and libargon2 are linked into $bin"
+          # The vendored archives stay out of the dynamic symbols, where a system library's calls to its own
+          # libcrypto would bind to them.
+          dynamic=$(nm -D --defined-only "${bin}")
+          # None is found on a correct link.
+          exported=$(grep -E ' (EVP_|HKDF_|argon2)' <<<"${dynamic}" || true)
+          if [[ -n "${exported}" ]]; then
+            first=$(head -3 <<<"${exported}")
+            printf '::error::%s exports vendored symbols: %s\n' "${bin}" "${first//$'\n'/ }"
+            exit 1
+          fi
+          printf 'OK: no vendored symbol is exported from %s\n' "${bin}"
+
+      - name: Execute TPM Unit
+        # kufuli-tpm links tpm2-tss by soname, which a static link cannot take.
+        if: matrix.link == 'dynamic'
+        shell: bash
+        run: ./project/scripts/tpm/in-container.sh
 
       - name: Package Artefacts
         if: matrix.link == 'dynamic'
