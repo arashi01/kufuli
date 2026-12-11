@@ -695,3 +695,6 @@ private[kufuli] trait PageSealerTransfer:
       * or open is in flight on another thread.
       */
     def transfer(): Ptr[Byte] = sealer.engine.transfer()
+// Empty here: the effect tier runs work that holds a thread on cats-effect's blocking pool, over the direct form.
+private[kufuli] trait KeysOffload
+private[kufuli] trait KDFOffload

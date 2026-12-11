@@ -165,6 +165,16 @@ class CoseSuite extends munit.FunSuite:
     }
   }
 
+  test("COSE_Sign1 messages another implementation signed under PS384 and PS512 verify, and a changed payload is refused") {
+    import Vectors.*
+    val key = got(PublicKey.parse(RSA)(SPKI(hex(pss_rsa_spki))))
+    List((CoseAlg.PS384, pss_cose_ps384, pss_cose_ps384_changed), (CoseAlg.PS512, pss_cose_ps512, pss_cose_ps512_changed)).foreach {
+      (alg, signed, changed) =>
+        assertEquals(CoseSign1.parse(hex(signed)).flatMap(_.verify(alg, key, None)), Right(()), alg.toString)
+        assert(CoseSign1.parse(hex(changed)).flatMap(_.verify(alg, key, None)).isLeft, alg.toString)
+    }
+  }
+
   test("a v2 time-stamp's input is the CounterSignature structure over the signature as a byte string") {
     assertEquals(c2pa.timeStampInput(sig1).toArray.toList, counterInputOver(bstr(sig1.toArray)))
   }

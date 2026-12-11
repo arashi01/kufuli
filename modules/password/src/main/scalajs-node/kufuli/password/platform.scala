@@ -23,56 +23,68 @@ package kufuli.password
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
 import scala.scalajs.js.typedarray.Int8Array
-import scala.scalajs.js.typedarray.Uint8Array
 import scala.scalajs.js.typedarray.byteArray2Int8Array
-import scala.scalajs.js.typedarray.int8Array2ByteArray
 
 import boilerplate.Read
 import boilerplate.Slice
 
-// node:crypto serves Argon2 (`argon2Sync`, Node 24.7) and has no bcrypt, so a bcrypt hash verifies as
+// node:crypto serves Argon2 (`argon2Sync` and `argon2`, Node 24.7) and has no bcrypt, so a bcrypt hash verifies as
 // UnsupportedHash here. This source set is the Node row's alone: a `node:crypto` import reaches no browser artifact.
 
 private[password] object nodeArgon2:
   @js.native
   @JSImport("node:crypto", JSImport.Default)
   object crypto extends js.Object:
-    def argon2Sync(algorithm: String, parameters: js.Any): Uint8Array = js.native
+    def argon2Sync(algorithm: String, parameters: js.Any): js.Dynamic = js.native
+    def argon2(algorithm: String, parameters: js.Any, callback: js.Function2[js.Any | Null, js.Dynamic, Unit]): Unit = js.native
 
-  def u8(a: Array[Byte]): Uint8Array =
-    val i8 = byteArray2Int8Array(a)
-    new Uint8Array(i8.buffer, i8.byteOffset, i8.length)
-  def bytes(u: Uint8Array): Array[Byte] = int8Array2ByteArray(new Int8Array(u.buffer, u.byteOffset, u.length))
-  def zero(u: Uint8Array): Unit = (0 until u.length).foreach(i => u(i) = 0.toShort)
+  def options(message: Int8Array, salt: Slice[Read], params: Argon2Params, length: Int): js.Object =
+    js.Dynamic.literal(
+      message = message,
+      nonce = byteArray2Int8Array(salt.toArray),
+      parallelism = params.parallelism,
+      tagLength = length,
+      memory = params.kib,
+      passes = params.iterations
+    )
 end nodeArgon2
 
 private[password] trait Argon2Platform:
   given argon2: Argon2 = new Argon2:
+    // The words are staged for node and zeroed once it is done with them; the tag, a key on `deriveKey`'s path, leaves
+    // node's buffer as kufuli takes it.
     private[password] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): Array[Byte] =
-      // The password is copied twice, into an array and a JS buffer: each is erased once the next holds it. The tag
-      // is the key on `deriveKey`'s path, so Node's own buffer is erased once the array holds it.
-      val pw = password.toArray
-      val message = nodeArgon2.u8(pw)
-      Slice.of(pw).wipe()
-      val tag =
-        try
-          nodeArgon2.crypto.argon2Sync(
-            "argon2id",
-            js.Dynamic.literal(
-              message = message,
-              nonce = nodeArgon2.u8(salt.toArray),
-              parallelism = params.parallelism,
-              tagLength = length,
-              memory = params.kib,
-              passes = params.iterations
-            )
-          )
-        finally nodeArgon2.zero(message)
-      val out = nodeArgon2.bytes(tag)
-      nodeArgon2.zero(tag)
-      out
+      val message = kufuli.node.staged(password)
+      try kufuli.node.taken(nodeArgon2.crypto.argon2Sync("argon2id", nodeArgon2.options(message, salt, params, length)))
+      finally kufuli.node.zero(message)
+    // The staged words are node's until the callback runs (libuv's pool reads them), so they are zeroed there, or at
+    // once when the call itself refuses.
+    private[password] def hash(
+      password: Slice[Read],
+      salt: Slice[Read],
+      params: Argon2Params,
+      length: Int,
+      done: Either[Throwable, Array[Byte]] => Unit): Unit =
+      val message = kufuli.node.staged(password)
+      val callback: js.Function2[js.Any | Null, js.Dynamic, Unit] = (err, tag) =>
+        kufuli.node.zero(message)
+        done(kufuli.node.failure(err).toLeft(kufuli.node.taken(tag)))
+      try nodeArgon2.crypto.argon2("argon2id", nodeArgon2.options(message, salt, params, length), callback)
+      catch
+        case t: js.JavaScriptException =>
+          kufuli.node.zero(message)
+          done(Left(t))
     end hash
 end Argon2Platform
+
+// node:crypto's asynchronous Argon2, which the effect tier runs through; each call runs `done` once, from the loop.
+private[password] trait Argon2Offload:
+  private[password] def hash(
+    password: Slice[Read],
+    salt: Slice[Read],
+    params: Argon2Params,
+    length: Int,
+    done: Either[Throwable, Array[Byte]] => Unit): Unit
 
 private[password] trait LegacyPlatform:
   given legacy: ImportedHash.Legacy = new ImportedHash.Legacy:

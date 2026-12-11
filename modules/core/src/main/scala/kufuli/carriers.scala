@@ -102,8 +102,39 @@ end HKDF
   * kufuli-password owns. Composed over HMAC where a back end's own PBKDF2 cannot take a byte password.
   */
 object PBKDF2:
-  extension (p: PBKDF2.type)
-    /** Derived octets in a buffer the caller owns and wipes. */
-    def derive(hash: HashSpec[? <: SHA2 | SHA1], password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int)(using k: KDF): Slice[Write] =
-      require(iterations >= 1 && length > 0 && length <= 255 * hash.length, "PBKDF2 parameters")
-      Slice.of(k.pbkdf2(hash, password, salt, iterations, length))
+  // `derive`'s overloads sit in a given because, as extensions of `PBKDF2` itself, they do not resolve (Scala 3.9.0);
+  // they move onto `PBKDF2` once a release resolves them there.
+  /** PBKDF2's direct forms: `derive` by a length or by a key's spec. */
+  sealed trait Direct
+  given direct: Direct:
+    extension (p: PBKDF2.type)
+      /** Derived octets in a buffer the caller owns and wipes: SCRAM's salted password, a format's octets. */
+      def derive(hash: HashSpec[? <: SHA2 | SHA1], password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int)(using
+        KDF
+      ): Slice[Write] =
+        Slice.of(PBKDF2.octets(hash, password, salt, iterations, length))
+      /** A key of `as`'s algorithm, its octets never the caller's to hold or wipe: a key a counterparty's format derives
+        * from a passphrase (PKCS#5).
+        */
+      def derive[A <: AeadAlgorithm](hash: HashSpec[? <: SHA2 | SHA1], password: Slice[Read], salt: Slice[Read], iterations: Int, as: AeadSpec[A])(using
+        KDF
+      ): SecretKey[A] =
+        SecretKey.adopt(PBKDF2.octets(hash, password, salt, iterations, as.keyLength))
+      def derive[H <: HashAlgorithm](hash: HashSpec[? <: SHA2 | SHA1], password: Slice[Read], salt: Slice[Read], iterations: Int, as: MacSpec[H])(using
+        KDF
+      ): SecretKey[HMAC[H]] =
+        SecretKey.adopt(PBKDF2.octets(hash, password, salt, iterations, as.hash.length))
+      def derive[W <: WrapAlgorithm](hash: HashSpec[? <: SHA2 | SHA1], password: Slice[Read], salt: Slice[Read], iterations: Int, as: WrapSpec[W])(using
+        KDF
+      ): SecretKey[W] =
+        SecretKey.adopt(PBKDF2.octets(hash, password, salt, iterations, as.keyLength))
+  end direct
+  private def octets(hash: HashSpec[? <: SHA2 | SHA1], password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int)(using
+    k: KDF
+  ): Array[Byte] =
+    check(hash, iterations, length)
+    k.pbkdf2(hash, password, salt, iterations, length)
+  // At least one iteration and one to 255 hash blocks of output, a programmer's error to pass: the one check for the
+  // direct and effect tiers, run before any back end is handed the work.
+  private[kufuli] def check(hash: HashSpec[? <: SHA2 | SHA1], iterations: Int, length: Int): Unit =
+    require(iterations >= 1 && length > 0 && length <= 255 * hash.length, "PBKDF2 parameters")

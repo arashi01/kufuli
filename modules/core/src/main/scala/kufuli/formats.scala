@@ -25,6 +25,12 @@ import boilerplate.Read
 import boilerplate.Secret
 import boilerplate.Slice
 
+/** A curve point's SEC 1 form (2.3.3): uncompressed (04, x, y) or compressed (02 or 03 by y's
+  * parity, then x).
+  */
+enum PointForm derives CanEqual:
+  case Uncompressed, Compressed
+
 // The format is in the type, never the name: a door is `parse`, overloaded on the owned format type it
 // is handed. Construction is the caller's claim about bytes in hand, not a validation; the door parses.
 

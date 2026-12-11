@@ -26,6 +26,7 @@ import scala.annotation.targetName
 import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.TypedError
+import boilerplate.Write
 import boilerplate.codec
 import boilerplate.codec.Base64Unpadded
 import world.quantity.Kind
@@ -67,20 +68,25 @@ object Argon2Params:
   extension (p: Argon2Params) private[password] def kib: Int = p.memory.amount.numerator.toInt
 end Argon2Params
 
+// `Argon2Offload` is each platform's: on Node it carries node:crypto's asynchronous form, which the effect tier runs
+// through; on the JVM and Native it is empty.
 /** The back end's memory-hard primitive. */
 @annotation.implicitNotFound("Argon2 is not provided by this kufuli back end")
-trait Argon2:
+trait Argon2 extends Argon2Offload:
   // An RFC 9106 tag of one length is not a prefix of a longer one, so the length reaches the primitive.
   private[password] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): Array[Byte]
 
 object Argon2 extends Argon2Platform:
   private def derive[K](words: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int)(make: Slice[Read] => Either[InvalidKey, K])(
     using a: Argon2): Either[InvalidParams.type, K] =
-    if salt.length < Phc.minimumSaltBytes then Left(InvalidParams)
-    else
-      val octets = a.hash(words, salt, params, length)
-      try Right(demand(make(Slice.of(octets))))
-      finally Slice.of(octets).wipe()
+    if !saltValid(salt) then Left(InvalidParams)
+    else Right(keyed(a.hash(words, salt, params, length))(make))
+  // The steps around the memory-hard call, shared by the direct and effect tiers. RFC 9106 3.1: a salt of at least
+  // 8 bytes.
+  private[password] def saltValid(salt: Slice[Read]): Boolean = salt.length >= Phc.minimumSaltBytes
+  private[password] def keyed[K](octets: Array[Byte])(make: Slice[Read] => Either[InvalidKey, K]): K =
+    try demand(make(Slice.of(octets)))
+    finally Slice.of(octets).wipe()
 
   extension (door: Argon2.type)
     /** A key from a person's words, of the spec's length: a passphrase-derived root, an escrow
@@ -173,20 +179,27 @@ object Password:
       * store.
       */
     def hash(password: Slice[Read], params: Argon2Params)(using a: Argon2, r: Random): PasswordHash =
-      val salt = Random.bytes(16).toSlice.toArray
-      PasswordHash.adopt(Phc.emit(params, salt, a.hash(password, Slice.of(salt), params, 32)))
+      val salt = salted()
+      emitted(params, salt, a.hash(password, Slice.of(salt), params, 32))
 
     /** Recomputes under the stored cost and compares in constant time. */
     def verify(password: Slice[Read], stored: PasswordHash, policy: Argon2Params)(using a: Argon2): PasswordCheck =
-      // Every PasswordHash was read at its door, so a failure here is a broken invariant, raised.
-      val parsed = demand(Phc.read(stored.value))
-      val computed = a.hash(password, Slice.of(parsed.salt), parsed.params, parsed.hash.length)
-      if !Slice.of(computed).constantTimeEquals(Slice.of(parsed.hash)) then PasswordCheck.Rejected
-      else
-        val cost = parsed.params
-        val weaker = cost.kib < policy.kib || cost.iterations < policy.iterations || cost.parallelism < policy.parallelism
-        PasswordCheck.Verified(Option.when(weaker)(policy))
+      val parsed = read(stored)
+      judged(parsed, a.hash(password, Slice.of(parsed.salt), parsed.params, parsed.hash.length), policy)
   end extension
+
+  // The steps around the memory-hard call, shared by the direct and effect tiers.
+  private[password] def salted()(using Random): Array[Byte] = Random.bytes(16).toSlice.toArray
+  private[password] def emitted(params: Argon2Params, salt: Array[Byte], hash: Array[Byte]): PasswordHash =
+    PasswordHash.adopt(Phc.emit(params, salt, hash))
+  // Every PasswordHash was read at its door, so a failure here is a broken invariant, raised.
+  private[password] def read(stored: PasswordHash): Phc.Parsed = demand(Phc.read(stored.value))
+  private[password] def judged(parsed: Phc.Parsed, computed: Array[Byte], policy: Argon2Params): PasswordCheck =
+    if !Slice.of(computed).constantTimeEquals(Slice.of(parsed.hash)) then PasswordCheck.Rejected
+    else
+      val cost = parsed.params
+      val weaker = cost.kib < policy.kib || cost.iterations < policy.iterations || cost.parallelism < policy.parallelism
+      PasswordCheck.Verified(Option.when(weaker)(policy))
 end Password
 
 /** A hash imported from another system, verified once at login and then replaced: kufuli never
@@ -195,9 +208,9 @@ end Password
 sealed abstract class ImportedHash
 object ImportedHash:
   // $2a$, $2b$, $2y$: Spring, Rails, Laravel, WordPress, Auth0.
-  final private case class BCrypt(stored: String) extends ImportedHash
+  final private[password] case class BCrypt(stored: String) extends ImportedHash
   // Django's `pbkdf2_sha256` and `pbkdf2_sha1`: the salt is the stored text's UTF-8, the digest the hash's length.
-  final private case class DjangoPBKDF2(hash: HashSpec[? <: SHA256 | SHA1], iterations: Int, salt: String, digest: Array[Byte])
+  final private[password] case class DjangoPBKDF2(hash: HashSpec[? <: SHA256 | SHA1], iterations: Int, salt: String, digest: Array[Byte])
       extends ImportedHash
 
   // OpenBSD's bcrypt takes a cost from 4 to 31. A compiled Pattern is immutable and safe across threads.
@@ -230,8 +243,13 @@ object ImportedHash:
       val matched: Option[Boolean] = h match
         case BCrypt(stored)                      => l.bcrypt(password, stored)
         case DjangoPBKDF2(hash, n, salt, digest) =>
-          val derived = PBKDF2.derive(hash, password, Slice.of(salt.getBytes("UTF-8").nn), n, digest.length)
-          try Some(derived.constantTimeEquals(Slice.of(digest)))
-          finally derived.wipe()
-      matched.toRight(UnsupportedHash).map(m => if m then PasswordCheck.Verified(Some(policy)) else PasswordCheck.Rejected)
+          Some(compared(PBKDF2.derive(hash, password, Slice.of(salt.getBytes("UTF-8").nn), n, digest.length), digest))
+      outcome(matched, policy)
+
+  // The steps around the scheme's call, shared by the direct and effect tiers.
+  private[password] def compared(derived: Slice[Write], digest: Array[Byte]): Boolean =
+    try derived.constantTimeEquals(Slice.of(digest))
+    finally derived.wipe()
+  private[password] def outcome(matched: Option[Boolean], policy: Argon2Params): Either[UnsupportedHash.type, PasswordCheck] =
+    matched.toRight(UnsupportedHash).map(m => if m then PasswordCheck.Verified(Some(policy)) else PasswordCheck.Rejected)
 end ImportedHash

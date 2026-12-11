@@ -60,19 +60,22 @@ val second = writer.seal(Slice.of(chunk2), last = true)
 
 ## Sealing to a named reader
 
-HPKE (RFC 9180, base mode) seals to the holder of an X25519 public key:
+HPKE (RFC 9180, base mode) seals to the holder of an X25519 or a P-256 public key, the suite naming the KEM:
 
 ```scala
 val box = HPKE.seal(HPKE.Suite.X25519ChaCha20Poly1305, reader, info, aad, Slice.of(message))
 HPKE.open(HPKE.Suite.X25519ChaCha20Poly1305, readerPair, box, info, aad)   // Either[AuthFailed.type | InvalidKey, ...]
+HPKE.seal(HPKE.Suite.P256AES128GCM, p256Reader, info, aad, Slice.of(message))
 ```
 
 ## Recovering a root from two shares
 
 `Escrow.split(root, keeper, organisation)` wraps a root under a key only two shares derive together: the keeper's, an
 HMAC key drawn at random or derived from the keeper's words with `Argon2.deriveKey`, and the organisation's, sealed to
-the organisation's X25519 key. `Escrow.recover(record, keeper, organisationShare, AES256GCM)` gives the root back, and
-either share alone is `AuthFailed`.
+the organisation's X25519 or P-256 key. `Escrow.openShare(record, organisation)` opens that share with the
+organisation's key pair, and under `kufuli.effect.given` with a holder that keeps the key;
+`Escrow.recover(record, keeper, organisationShare, AES256GCM)` gives the root back, and either share alone is
+`AuthFailed`.
 
 ## Signing and verifying
 
@@ -85,7 +88,9 @@ pair.publicKey.verify(Slice.of(message), sig)   // Either[SignatureRejected.type
 RSA names its size and its padding: `RSA.generate(RSA.bits(3072))`,
 `key.sign(data, Scheme.RSAPSS(SHA256))`. Keys enter through doors named by the format in hand -
 `PublicKey.parse(P256)(spki)`, `PublicKey.parse(Ed25519)(raw)`, `PrivateKey.parse(RSA)(pkcs8)`, and
-`PrivateKey.of(Ed25519)(seed)` for a key a seed determines.
+`PrivateKey.of(Ed25519)(seed)` for a key a seed determines. A curve key's raw form is its SEC 1 point:
+`PublicKey.parse(P256)(raw)` reads it compressed or uncompressed, `key.raw` writes it uncompressed and
+`key.point(PointForm.Compressed)` compressed.
 
 ## Meeting a counterparty's format
 
@@ -126,7 +131,9 @@ page. `PageSealer.transient()` seals temporary files under a key that is never s
 ## Running in cats-effect
 
 `import kufuli.effect.given` selects the effect form of every operation under the same name, with
-its typed error in the channel and work that holds a thread on the blocking pool:
+its typed error in the channel and work that holds a thread, such as RSA generation or PBKDF2, off the thread that
+serves the program: cats-effect's blocking pool on the JVM and Native, libuv's pool on Node, so the event loop keeps
+serving:
 
 ```scala
 import kufuli.effect.given
@@ -220,7 +227,7 @@ kufuli.password.effect.given` selects the effect form of each operation.
 
 ## Reproducing output in tests
 
-Every draw kufuli makes - a symmetric key, a nonce, a salt, an escrow share, HPKE's ephemeral key -
+Every draw kufuli makes - a symmetric key, a nonce, a salt, an escrow share, HPKE's X25519 ephemeral key -
 comes from the `Random` in scope, so a test that supplies the testkit's source gets the same bytes on
 every platform for the same seed and the same order of draws:
 
@@ -235,8 +242,8 @@ given Random = DRBG(Slice.of("fixture".getBytes))
 val box = key.seal(Slice.of(record), aad)   // the same box on every run
 ```
 
-A key pair is the back end's own and the page sealer draws its nonces in C, so neither draws from it;
-a fixed pair comes from `PrivateKey.of(alg)(seed)`.
+A key pair is the back end's own, a P-256 seal's ephemeral pair included, and the page sealer draws its nonces in C,
+so neither draws from it; a fixed pair comes from `PrivateKey.of(alg)(seed)`.
 
 ## Platform capabilities
 

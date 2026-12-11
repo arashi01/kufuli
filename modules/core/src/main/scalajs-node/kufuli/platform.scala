@@ -29,6 +29,7 @@ import scala.scalajs.js.typedarray.byteArray2Int8Array
 import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.Write
+import boilerplate.nullable.*
 
 // The Node back end: node:crypto on Node 24.7 and later. A key is its `KeyObject`, made once at import
 // or generation, a symmetric key included (`createSecretKey`), and Node derives a public key from a
@@ -55,7 +56,7 @@ private[kufuli] object Platform:
     val staged = byteArray2Int8Array(bytes)
     val key = node.c.createSecretKey(staged)
     Slice.of(bytes).wipe()
-    val _ = staged.asInstanceOf[js.Dynamic].fill(0) // scalafix:ok DisableSyntax.asInstanceOf; TypedArray.fill
+    node.zero(staged)
     SecretKey.held(Held(key, Release(() => ())))
   def secretLength(h: SecretHandle): Int = h.symmetricKeySize.asInstanceOf[Int] // scalafix:ok DisableSyntax.asInstanceOf; KeyObject.symmetricKeySize is a number
   def catalog(alg: DER.Alg): Option[Keys[?]] = alg match
@@ -79,6 +80,13 @@ private[kufuli] object node:
   // node:crypto takes JavaScript's null for "no digest" (EdDSA, ML-DSA).
   private val jsNull: js.Any = null.asInstanceOf[js.Any] // scalafix:ok DisableSyntax.null, DisableSyntax.asInstanceOf; a JavaScript null argument, not a Scala value
   def in(s: Slice[Read]): Int8Array = byteArray2Int8Array(s.toArray)
+
+  // A secret's copy for node:crypto, the intermediate array wiped: the caller zeroes the result
+  // once node is done.
+  def staged(s: Slice[Read]): Int8Array =
+    val a = s.toArray
+    try byteArray2Int8Array(a)
+    finally Slice.of(a).wipe()
   def out(b: js.Dynamic): Array[Byte] =
     val u = b.asInstanceOf[Uint8Array] // scalafix:ok DisableSyntax.asInstanceOf; every node:crypto result here is a Buffer
     val a = new Array[Byte](u.length)
@@ -87,6 +95,19 @@ private[kufuli] object node:
       a(i) = u(i).toByte
       i += 1
     a
+
+  // `b`'s octets, `b` then zeroed: a derived secret leaves node's buffer as soon as kufuli holds
+  // it.
+  def taken(b: js.Dynamic): Array[Byte] =
+    val a = out(b)
+    val _ = b.fill(0)
+    a
+
+  // Zeroes a buffer kufuli staged a secret in.
+  def zero(b: Int8Array): Unit =
+    val _ = b.asInstanceOf[js.Dynamic].fill(0) // scalafix:ok DisableSyntax.asInstanceOf; TypedArray.fill
+  // node:crypto's callback error, `null` or absent on success, as the throwable `done` takes.
+  def failure(err: js.Any | Null): Option[Throwable] = err.option.filterNot(js.isUndefined).map(js.JavaScriptException(_))
 
   val random: Random = new Random:
     private[kufuli] def fill(dst: Slice[Write]): Unit =
@@ -148,6 +169,9 @@ private[kufuli] object node:
     private[kufuli] def generate(bits: Int): (PublicHandle, PrivateHandle) =
       val kp = c.generateKeyPairSync(kind, options(bits))
       (kp.publicKey, kp.privateKey)
+    private[kufuli] def generate(bits: Int, done: Either[Throwable, (PublicHandle, PrivateHandle)] => Unit): Unit =
+      val callback: js.Function3[js.Any | Null, js.Dynamic, js.Dynamic, Unit] = (err, pub, priv) => done(failure(err).toLeft((pub, priv)))
+      val _ = c.generateKeyPair(kind, options(bits), callback)
     // SEC 1 2.3.4: a compressed point is expanded before the key object is made, which then holds and
     // exports the uncompressed form, as the JDK and aws-lc export it, so a key id over the SPKI is the
     // same everywhere.
@@ -175,14 +199,13 @@ private[kufuli] object node:
         )
       catch case _: js.JavaScriptException => Left(Refused)
     private[kufuli] def privateOf(pkcs8: Slice[Read]): Either[Refused.type, PrivateHandle] =
-      val staged = in(pkcs8)
-      try Right(c.createPrivateKey(js.Dynamic.literal(key = staged, format = "der", `type` = "pkcs8")))
+      val octets = staged(pkcs8)
+      try Right(c.createPrivateKey(js.Dynamic.literal(key = octets, format = "der", `type` = "pkcs8")))
       catch case _: js.JavaScriptException => Left(Refused)
-      finally
-        val _ = staged.asInstanceOf[js.Dynamic].fill(0) // scalafix:ok DisableSyntax.asInstanceOf; TypedArray.fill
+      finally zero(octets)
     private[kufuli] def spki(key: PublicHandle): Array[Byte] = out(key.`export`(js.Dynamic.literal(`type` = "spki", format = "der")))
     private[kufuli] def pkcs8(key: PrivateHandle): Option[Array[Byte]] = Some(
-      out(key.`export`(js.Dynamic.literal(`type` = "pkcs8", format = "der")))
+      taken(key.`export`(js.Dynamic.literal(`type` = "pkcs8", format = "der")))
     )
   end Family
   final class RawFamily[A <: Algorithm](family: Family[A]) extends RawKeys[A]:
@@ -233,50 +256,99 @@ private[kufuli] object node:
     case (k, _) => (jsNull, k)
   }
 
-  // diffieHellman takes x25519 and ec KeyObjects alike.
+  // diffieHellman takes x25519 and ec KeyObjects alike. Every secret node:crypto returns below - an agreed or
+  // encapsulated secret, an unwrapped or decrypted key, a key's export - leaves its buffer through `taken`, and every
+  // key kufuli hands it is staged and zeroed.
   def agreement[A <: AgreementAlgorithm]: Agreement[A] = new Agreement[A]:
     private[kufuli] def agree(key: PrivateHandle, peer: PublicHandle): Array[Byte] =
-      out(c.diffieHellman(js.Dynamic.literal(privateKey = key, publicKey = peer)))
+      taken(c.diffieHellman(js.Dynamic.literal(privateKey = key, publicKey = peer)))
 
   def kem[K <: KemAlgorithm]: KEM[K] = new KEM[K]:
     private[kufuli] def encapsulate(key: PublicHandle): (Array[Byte], Array[Byte]) =
       val r = c.encapsulate(key)
-      (out(r.sharedKey), out(r.ciphertext))
-    private[kufuli] def decapsulate(key: PrivateHandle, ciphertext: Slice[Read]): Array[Byte] = out(c.decapsulate(key, in(ciphertext)))
+      (taken(r.sharedKey), out(r.ciphertext))
+    private[kufuli] def decapsulate(key: PrivateHandle, ciphertext: Slice[Read]): Array[Byte] = taken(c.decapsulate(key, in(ciphertext)))
 
   val kdf: KDF = new KDF:
     private[kufuli] def extract(hash: HashSpec[? <: SHA2], salt: Slice[Read], ikm: Slice[Read]): Array[Byte] =
-      val s = if salt.isEmpty then new Array[Byte](hash.length) else salt.toArray
-      out(c.createHmac(hashName(hash), byteArray2Int8Array(s)).update(in(ikm)).digest())
+      // The salt is a secret where a protocol passes one (HPKE's key schedule passes the KEM's shared secret, TLS 1.3's
+      // its derived secrets), so it is staged and zeroed as the input is.
+      val key = if salt.isEmpty then byteArray2Int8Array(new Array[Byte](hash.length)) else node.staged(salt)
+      val staged = node.staged(ikm)
+      try taken(c.createHmac(hashName(hash), key).update(staged).digest())
+      finally
+        zero(key)
+        zero(staged)
     private[kufuli] def expand(hash: HashSpec[? <: SHA2], prk: Slice[Read], info: Slice[Read], length: Int): Array[Byte] =
       val result = new Array[Byte](length)
       var t = Array.emptyByteArray // scalafix:ok DisableSyntax.var; one HMAC per output block, chained on the last
       var i = 0 // scalafix:ok
-      while i * hash.length < length do // scalafix:ok
-        t = out(c.createHmac(hashName(hash), in(prk)).update(byteArray2Int8Array(t ++ info.toArray :+ (i + 1).toByte)).digest())
-        System.arraycopy(t, 0, result, i * hash.length, math.min(hash.length, length - i * hash.length))
-        i += 1
-      result
+      val staged = node.staged(prk)
+      try
+        while i * hash.length < length do // scalafix:ok
+          val joined = t ++ info.toArray :+ (i + 1).toByte // T(i-1) | info | i, T(i-1) secret
+          val block = byteArray2Int8Array(joined)
+          Slice.of(joined).wipe()
+          Slice.of(t).wipe()
+          t = taken(c.createHmac(hashName(hash), staged).update(block).digest())
+          zero(block)
+          System.arraycopy(t, 0, result, i * hash.length, math.min(hash.length, length - i * hash.length))
+          i += 1
+        result
+      finally
+        zero(staged)
+        Slice.of(t).wipe()
+      end try
+    end expand
     private[kufuli] def pbkdf2(
       hash: HashSpec[? <: SHA2 | SHA1],
       password: Slice[Read],
       salt: Slice[Read],
       iterations: Int,
       length: Int): Array[Byte] =
-      out(c.pbkdf2Sync(in(password), in(salt), iterations, length, hashName(hash)))
+      val staged = node.staged(password)
+      try taken(c.pbkdf2Sync(staged, in(salt), iterations, length, hashName(hash)))
+      finally zero(staged)
+    // The staged password is node's until the callback runs (libuv's pool reads it), so it is zeroed there, or at once
+    // when the call itself refuses.
+    private[kufuli] def pbkdf2(
+      hash: HashSpec[? <: SHA2 | SHA1],
+      password: Slice[Read],
+      salt: Slice[Read],
+      iterations: Int,
+      length: Int,
+      done: Either[Throwable, Array[Byte]] => Unit): Unit =
+      val staged = node.staged(password)
+      val callback: js.Function2[js.Any | Null, js.Dynamic, Unit] = (err, derived) =>
+        zero(staged)
+        done(failure(err).toLeft(taken(derived)))
+      try
+        val _ = c.pbkdf2(staged, in(salt), iterations, length, hashName(hash), callback)
+      catch
+        case t: js.JavaScriptException =>
+          zero(staged)
+          done(Left(t))
+    end pbkdf2
 
   def wrap[W <: WrapAlgorithm](name: String, iv: String): Wrap[W] = new Wrap[W]:
     private[kufuli] def wrap(kek: SecretHandle, target: Slice[Read]): Array[Byte] =
       val cipher = c.createCipheriv(name, kek, Buffer.from(iv, "hex"))
-      out(cipher.update(in(target))) ++ out(cipher.`final`())
+      val staged = node.staged(target)
+      try out(cipher.update(staged)) ++ out(cipher.`final`())
+      finally zero(staged)
     private[kufuli] def wrapKey(kek: SecretHandle, target: SecretHandle): Array[Byte] =
-      val material = out(target.`export`())
+      val material = taken(target.`export`())
       try wrap(kek, Slice.of(material))
       finally Slice.of(material).wipe()
     private[kufuli] def unwrap(kek: SecretHandle, wrapped: Slice[Read]): Option[Array[Byte]] =
       try
         val d = c.createDecipheriv(name, kek, Buffer.from(iv, "hex"))
-        Some(out(d.update(in(wrapped))) ++ out(d.`final`()))
+        val first = taken(d.update(in(wrapped)))
+        try
+          val last = taken(d.`final`())
+          try Some(first ++ last)
+          finally Slice.of(last).wipe()
+        finally Slice.of(first).wipe()
       catch case _: js.JavaScriptException => None
 
   val rsaCrypt: RSACrypt = new RSACrypt:
@@ -287,9 +359,11 @@ private[kufuli] object node:
       // Node takes one OAEP hash for the label and MGF1 alike, so it has no `SplitMGF1` and no call reaches here.
       case OAEP.Split(_, _) => throw UnsupportedOperationException("OAEP with a separate MGF1 hash") // scalafix:ok DisableSyntax.throw; unreachable without SplitMGF1
     private[kufuli] def encrypt(key: PublicHandle, plaintext: Slice[Read], scheme: RSAEncryption): Array[Byte] =
-      out(c.publicEncrypt(options(key, scheme), in(plaintext)))
+      val staged = node.staged(plaintext) // a key in transport, as JWE's RSA-OAEP carries one
+      try out(c.publicEncrypt(options(key, scheme), staged))
+      finally zero(staged)
     private[kufuli] def decrypt(key: PrivateHandle, ciphertext: Slice[Read], scheme: RSAEncryption): Option[Array[Byte]] =
-      try Some(out(c.privateDecrypt(options(key, scheme), in(ciphertext))))
+      try Some(taken(c.privateDecrypt(options(key, scheme), in(ciphertext))))
       catch case _: js.JavaScriptException => None
 
   // CFB is a stream mode in OpenSSL, so the PKCS#7 padding the JDK applies to CFB is applied here.
@@ -427,6 +501,19 @@ private[kufuli] trait KemPlatform:
   given mlkem1024Kem: KEM[MLKEM1024] = node.kem
 private[kufuli] trait KdfPlatform:
   given kdf: KDF = node.kdf
+// node:crypto's asynchronous forms, which run on libuv's pool and leave the event loop serving the program. Scala.js
+// has one thread and `IO.blocking` runs on it, so the effect tier runs work that holds a thread through these.
+// Each calls `done` once, from the loop.
+private[kufuli] trait KeysOffload:
+  private[kufuli] def generate(bits: Int, done: Either[Throwable, (PublicHandle, PrivateHandle)] => Unit): Unit
+private[kufuli] trait KDFOffload:
+  private[kufuli] def pbkdf2(
+    hash: HashSpec[? <: SHA2 | SHA1],
+    password: Slice[Read],
+    salt: Slice[Read],
+    iterations: Int,
+    length: Int,
+    done: Either[Throwable, Array[Byte]] => Unit): Unit
 private[kufuli] trait WrapPlatform:
   given aes256kwp: Wrap[AES256KWP] = node.wrap("id-aes256-wrap-pad", "a65959a6")
   given aes128kwp: Wrap[AES128KWP] = node.wrap("id-aes128-wrap-pad", "a65959a6")

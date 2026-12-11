@@ -57,3 +57,6 @@ private[password] trait LegacyPlatform:
       val pw = password.toArray
       try Some(OpenBSDBCrypt.checkPassword(stored, pw))
       finally Slice.of(pw).wipe()
+
+// Empty here: the effect tier runs Argon2 on cats-effect's blocking pool, over the direct form.
+private[password] trait Argon2Offload

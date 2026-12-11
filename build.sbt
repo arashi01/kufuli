@@ -116,7 +116,7 @@ val `kufuli-effect` =
     .settings(description := "kufuli's effect tier: every operation as an Eff, selected by one import")
     .settings(libraryDependencies += boilerplateEffect)
     .jvmPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.dependsOn(kufuli.jvm(scala3)))
-    .jsPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.settings(jsSettings).dependsOn(kufuli.js(scala3)))
+    .jsPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.settings(jsSettings ++ jsNodeSourceDirs).dependsOn(kufuli.js(scala3)))
     .snxPlatform(
       Seq(scala3),
       Seq.empty[VirtualAxis],

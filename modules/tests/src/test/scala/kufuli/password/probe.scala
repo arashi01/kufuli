@@ -30,7 +30,7 @@ object PasswordProbe:
   /** The platform's Argon2, recording the thread it runs on. */
   def recordingArgon2(seen: AtomicReference[String]): Argon2 =
     val a = summon[Argon2]
-    new Argon2:
+    new RecordingArgon2(a):
       private[password] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): Array[Byte] =
         seen.set(Thread.currentThread().getName)
         a.hash(password, salt, params, length)
