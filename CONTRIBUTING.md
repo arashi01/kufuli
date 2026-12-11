@@ -8,6 +8,7 @@
 - Node.js 24.7 or newer for the Scala.js rows. 24.7 is the floor for `crypto.argon2`.
 - clang, CMake and make for the Scala Native row. sbt-snx fetches aws-lc and libargon2 from git at
   pinned commits and builds them locally; neither is vendored into the tree.
+- ShellCheck and shfmt, to check a change to the shell scripts under `project/scripts`.
 - On Windows the Native row additionally needs the MSVC toolchain on PATH through `vcvarsall.bat`,
   Ninja, and NASM on x86_64. sbt-snx never passes `-DCMAKE_C_COMPILER`, so the compiler it discovers
   on PATH must itself be the MSVC one.
@@ -56,6 +57,12 @@ sbt format
 headerCreateAll`). `check` is the read-only form CI runs, and additionally executes the
 capture-checking fixtures. Main and test sources compile under the same regime: `-Werror`,
 `-Yexplicit-nulls`, `-Wunused:all`.
+
+```
+project/scripts/lint-scripts.sh
+```
+
+runs ShellCheck and shfmt over the shell scripts, configured by `.shellcheckrc` and `.editorconfig`.
 
 ### The release gate
 

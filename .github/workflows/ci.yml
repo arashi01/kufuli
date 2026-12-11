@@ -358,6 +358,15 @@ jobs:
         continue-on-error: true
         run: sbt --server headerCheckAll
 
+      - name: Set up ShellCheck and shfmt
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends shellcheck shfmt
+
+      - name: Verify Shell Scripts
+        id: scripts
+        continue-on-error: true
+        shell: bash
+        run: ./project/scripts/lint-scripts.sh
+
       - name: Check for failures
         if: always()
         run: |
@@ -365,6 +374,7 @@ jobs:
           [[ "${{ steps.scalafmt.outcome }}" == "failure" ]] && failed="$failed scalafmtCheckAll"
           [[ "${{ steps.scalafix.outcome }}" == "failure" ]] && failed="$failed scalafixAll"
           [[ "${{ steps.headers.outcome }}" == "failure" ]] && failed="$failed headerCheckAll"
+          [[ "${{ steps.scripts.outcome }}" == "failure" ]] && failed="$failed lint-scripts.sh"
           if [[ -n "$failed" ]]; then
             echo "::error::Static analysis checks failed:$failed"
             exit 1
