@@ -29,6 +29,9 @@ val boilerplate: ModuleID = "africa.shuwari" %% "boilerplate" % "0.17.0"
 val boilerplateEffect: ModuleID = "africa.shuwari" %% "boilerplate-effect" % "0.17.0"
 val boilerplateTestkit: ModuleID = "africa.shuwari" %% "boilerplate-testkit" % "0.17.0"
 val jsoniter: ModuleID = "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-core" % "2.45.0"
+val worldVersion = "0.2.0-alpha.1"
+val worldCore: ModuleID = "africa.shuwari" %% "world-core" % worldVersion
+val worldQuantity: ModuleID = "africa.shuwari" %% "world-quantity" % worldVersion
 val bouncycastle: ModuleID = "org.bouncycastle" % "bcprov-jdk18on" % "1.87"
 val munit: ModuleID = "org.scalameta" %% "munit" % "1.3.6"
 val `munit-cats-effect`: ModuleID = "org.typelevel" %% "munit-cats-effect" % "2.2.1"
@@ -130,7 +133,7 @@ val `kufuli-jose` =
     .settings(fileHeaderSettings)
     .settings(publishSettings)
     .settings(description := "JOSE and COSE over kufuli: JWS, JWT, JWK and COSE keys")
-    .settings(libraryDependencies ++= Seq(boilerplateEffect, jsoniter))
+    .settings(libraryDependencies ++= Seq(boilerplateEffect, jsoniter, worldCore))
     .jvmPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.dependsOn(kufuli.jvm(scala3)))
     .jsPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.settings(jsSettings).dependsOn(kufuli.js(scala3)))
     .snxPlatform(
@@ -149,7 +152,7 @@ val `kufuli-password` =
     .settings(fileHeaderSettings)
     .settings(publishSettings)
     .settings(description := "Argon2id password hashing (PHC codec, policy rehash) over kufuli")
-    .settings(libraryDependencies += boilerplateEffect)
+    .settings(libraryDependencies ++= Seq(boilerplateEffect, worldQuantity))
     .jvmPlatform(
       Seq(scala3),
       Seq.empty[VirtualAxis],
@@ -189,6 +192,24 @@ val `kufuli-x509` =
         p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.snxNative(scala3))
     )
 
+val `kufuli-testkit` =
+  projectMatrix
+    .in(file("modules/testkit"))
+    .settings(compilerSettings)
+    .settings(rewriteSettings)
+    .settings(rewriteOwnership)
+    .settings(fileHeaderSettings)
+    .settings(publishSettings)
+    .settings(description := "A seeded Random for tests that reproduce kufuli's output byte for byte")
+    .jvmPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.dependsOn(kufuli.jvm(scala3)))
+    .jsPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.settings(jsSettings).dependsOn(kufuli.js(scala3)))
+    .snxPlatform(
+      Seq(scala3),
+      Seq.empty[VirtualAxis],
+      (p: Project) =>
+        p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.snxNative(scala3))
+    )
+
 val `kufuli-tests` =
   projectMatrix
     .in(file("modules/tests"))
@@ -219,7 +240,8 @@ val `kufuli-tests` =
             `kufuli-effect`.jvm(scala3),
             `kufuli-jose`.jvm(scala3),
             `kufuli-x509`.jvm(scala3),
-            `kufuli-password`.jvm(scala3)
+            `kufuli-password`.jvm(scala3),
+            `kufuli-testkit`.jvm(scala3)
           )
     )
     .jsPlatform(
@@ -233,7 +255,8 @@ val `kufuli-tests` =
             `kufuli-effect`.js(scala3),
             `kufuli-jose`.js(scala3),
             `kufuli-x509`.js(scala3),
-            `kufuli-password`.js(scala3)
+            `kufuli-password`.js(scala3),
+            `kufuli-testkit`.js(scala3)
           )
     )
     .snxPlatform(
@@ -252,7 +275,8 @@ val `kufuli-tests` =
             `kufuli-effect`.snxNative(scala3),
             `kufuli-jose`.snxNative(scala3),
             `kufuli-x509`.snxNative(scala3),
-            `kufuli-password`.snxNative(scala3)
+            `kufuli-password`.snxNative(scala3),
+            `kufuli-testkit`.snxNative(scala3)
           )
     )
 
@@ -263,7 +287,7 @@ val `kufuli-jvm` =
     .settings(rewriteOwnership)
     .jvmPlatform(Seq(scala3))
     .settings(publish / skip := true)
-    .aggregate(kufuli, `kufuli-effect`, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
+    .aggregate(kufuli, `kufuli-effect`, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-testkit`, `kufuli-tests`)
 
 val `kufuli-js` =
   projectMatrix
@@ -273,7 +297,7 @@ val `kufuli-js` =
     .jsPlatform(Seq(scala3))
     .defaultAxes(VirtualAxis.js, VirtualAxis.scalaABIVersion(scala3))
     .settings(publish / skip := true)
-    .aggregate(kufuli, `kufuli-effect`, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
+    .aggregate(kufuli, `kufuli-effect`, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-testkit`, `kufuli-tests`)
 
 val `kufuli-native` =
   projectMatrix
@@ -283,7 +307,7 @@ val `kufuli-native` =
     .snxPlatform(Seq(scala3))
     .defaultAxes(SNX.axis, VirtualAxis.scalaABIVersion(scala3))
     .settings(publish / skip := true)
-    .aggregate(kufuli, `kufuli-effect`, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
+    .aggregate(kufuli, `kufuli-effect`, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-testkit`, `kufuli-tests`)
 
 def jsSettings: List[Setting[?]] = List(
   scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.ESModule) },

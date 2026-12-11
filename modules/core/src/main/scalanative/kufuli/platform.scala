@@ -171,6 +171,16 @@ private[kufuli] object shim:
     out: Ptr[Byte],
     outLen: Ptr[CSize]): CInt =
     extern
+  def kufuli_block(
+    encrypt: CInt,
+    cipher: CInt,
+    key: Ptr[Byte],
+    iv: Ptr[Byte],
+    in: Ptr[Byte],
+    n: CSize,
+    out: Ptr[Byte],
+    outLen: Ptr[CSize]): CInt =
+    extern
 end shim
 
 private[kufuli] type PublicHandle = Ptr[Byte]
@@ -428,9 +438,10 @@ private[kufuli] object awslc:
   private val rsaMax = 2048
   val rsaSigning: Signing[RSA] = new Signing[RSA]:
     private def params(scheme: Scheme[RSA]): (Int, Int) = scheme match
-      case Scheme.RSAPKCS1(h) => (mdOf(h), 0)
-      case Scheme.RSAPSS(h)   => (mdOf(h), 1)
-      case _                  => (256, 0)
+      case Scheme.RSAPKCS1(h)  => (mdOf(h), 0)
+      case Scheme.RSAPKCS1SHA1 => (1, 0)
+      case Scheme.RSAPSS(h)    => (mdOf(h), 1)
+      case _                   => (256, 0)
     private[kufuli] def sign(key: PrivateHandle, data: Slice[Read], scheme: Scheme[RSA]): Array[Byte] =
       val (md, pss) = params(scheme)
       val out = new Array[Byte](rsaMax)
@@ -442,9 +453,12 @@ private[kufuli] object awslc:
       val (md, pss) = params(scheme)
       shim.kufuli_rsa_verify(key, md, pss, ptr(data), data.length.toCSize, ptr(signature), signature.length.toCSize) == 1
   val rsaCrypt: RSACrypt = new RSACrypt:
-    // padding 4 is RSA_PKCS1_OAEP_PADDING
+    // padding 1 is RSA_PKCS1_PADDING, 4 RSA_PKCS1_OAEP_PADDING; digest 1 is SHA-1
     private def params(scheme: RSAEncryption): (Int, Int, Int) = scheme match
-      case OAEP(h) => (4, mdOf(h), mdOf(h))
+      case interop.PKCS1v15 => (1, 0, 0)
+      case interop.OAEPSHA1 => (4, 1, 1)
+      case OAEP(h)          => (4, mdOf(h), mdOf(h))
+      case OAEP.Split(h, m) => (4, mdOf(h), mdOf(m))
     private def run(encrypt: Int, key: Ptr[Byte], scheme: RSAEncryption, in: Slice[Read]): Option[Array[Byte]] =
       val (pad, md, mgf) = params(scheme)
       val out = new Array[Byte](rsaMax)
@@ -456,6 +470,37 @@ private[kufuli] object awslc:
       demand(run(1, key, scheme, plaintext).toRight(()))
     private[kufuli] def decrypt(key: PrivateHandle, ciphertext: Slice[Read], scheme: RSAEncryption): Option[Array[Byte]] =
       run(0, key, scheme, ciphertext)
+
+  val blocks: interop.Blocks = new interop.Blocks:
+    // The C side's cipher codes, by mode and key length.
+    private def code(name: String, keyLength: Int): Int = name match
+      case "AES/ECB/PKCS5Padding" => if keyLength == 16 then 1 else 2
+      case "AES/CBC/PKCS5Padding" => if keyLength == 16 then 6 else 3
+      case "AES/CFB/PKCS5Padding" => if keyLength == 16 then 7 else 4
+      case _                      => 5
+    private def cfb(c: Int): Boolean = c == 4 || c == 7
+    // CFB is a stream mode in aws-lc, so the PKCS#7 padding the JDK applies to CFB is applied here.
+    private def pad(d: Array[Byte]): Array[Byte] =
+      val k = 16 - d.length % 16
+      d ++ Array.fill(k)(k.toByte)
+    private def unpad(d: Array[Byte]): Option[Array[Byte]] =
+      d.lastOption
+        .map(_ & 0xff)
+        .filter(k => k >= 1 && k <= 16 && k <= d.length && d.takeRight(k).forall(_ == k.toByte))
+        .map(k => d.dropRight(k))
+    private def run(encrypt: Int, c: Int, key: SecretHandle, iv: Option[Slice[Read]], in: Array[Byte]): Option[Array[Byte]] =
+      val out = new Array[Byte](in.length + 32)
+      val n = stackalloc[CSize]()
+      val ivp = iv.fold(empty.at(0))(ptr)
+      if keyed(key)((k, _) => shim.kufuli_block(encrypt, c, k, ivp, ptr(Slice.of(in)), in.length.toCSize, out.at(0), n)) == 1 then
+        Some(out.take((!n).toInt))
+      else None
+    private[kufuli] def encrypt(name: String, key: SecretHandle, iv: Option[Slice[Read]], data: Slice[Read]): Array[Byte] =
+      val c = code(name, Platform.secretLength(key))
+      demand(run(1, c, key, iv, if cfb(c) then pad(data.toArray) else data.toArray).toRight(()))
+    private[kufuli] def decrypt(name: String, key: SecretHandle, iv: Option[Slice[Read]], data: Slice[Read]): Option[Array[Byte]] =
+      val c = code(name, Platform.secretLength(key))
+      run(0, c, key, iv, data.toArray).flatMap(p => if cfb(c) then unpad(p) else Some(p))
 
   def agreement[A <: AgreementAlgorithm](length: Int): Agreement[A] = new Agreement[A]:
     private[kufuli] def agree(key: PrivateHandle, peer: PublicHandle): Array[Byte] =
@@ -637,6 +682,10 @@ private[kufuli] trait WrapPlatform:
   given aes128kw: Wrap[AES128KW] = awslc.wrap(0)
 private[kufuli] trait RSACryptPlatform:
   given rsaCrypt: RSACrypt = awslc.rsaCrypt
+private[kufuli] trait SplitMGF1Platform:
+  given splitMGF1: SplitMGF1 = new SplitMGF1 {}
+private[kufuli] trait BlocksPlatform:
+  given blocks: interop.Blocks = awslc.blocks
 private[kufuli] trait PageSealerPlatform:
   given pageSealers: PageSealer.Engines = awslc.pages
 private[kufuli] trait PageSealerTransfer:

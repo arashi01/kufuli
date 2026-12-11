@@ -17,6 +17,7 @@
 #include <openssl/aes.h>
 #include <openssl/bytestring.h>
 #include <openssl/chacha.h>
+#include <openssl/cipher.h>
 #include <openssl/digest.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
@@ -99,7 +100,6 @@ int kufuli_aead_open(int alg, const uint8_t *key, size_t key_len, const uint8_t 
   if (!EVP_AEAD_CTX_init(&ctx, kufuli_aead(alg), key, key_len, EVP_AEAD_DEFAULT_TAG_LENGTH, NULL)) return 0;
   int ok = EVP_AEAD_CTX_open(&ctx, out, out_len, max_out, nonce, nonce_len, in, in_len, ad, ad_len);
   EVP_AEAD_CTX_cleanup(&ctx);
-  if (!ok) OPENSSL_cleanse(out, max_out);
   return ok;
 }
 
@@ -113,9 +113,7 @@ int kufuli_aead_ctx_seal(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t *out_len,
 }
 int kufuli_aead_ctx_open(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t *out_len, size_t max_out, const uint8_t *nonce,
                          size_t nonce_len, const uint8_t *in, size_t in_len, const uint8_t *ad, size_t ad_len) {
-  int ok = EVP_AEAD_CTX_open(ctx, out, out_len, max_out, nonce, nonce_len, in, in_len, ad, ad_len);
-  if (!ok) OPENSSL_cleanse(out, max_out);
-  return ok;
+  return EVP_AEAD_CTX_open(ctx, out, out_len, max_out, nonce, nonce_len, in, in_len, ad, ad_len);
 }
 void kufuli_aead_ctx_free(EVP_AEAD_CTX *ctx) { EVP_AEAD_CTX_free(ctx); }
 
@@ -302,13 +300,40 @@ int kufuli_rsa_verify(EVP_PKEY *key, int md, int pss, const uint8_t *in, size_t 
   EVP_MD_CTX_free(ctx);
   return ok;
 }
-// OAEP with label hash `md` and MGF1 hash `mgf1`; out_len holds the caller's capacity on entry.
+// padding: 1 PKCS#1 v1.5, 4 OAEP with label hash `md` and MGF1 hash `mgf1`; out_len holds the caller's capacity on
+// entry.
 int kufuli_rsa_crypt(int encrypt, EVP_PKEY *key, int padding, int md, int mgf1, const uint8_t *in, size_t n, uint8_t *out, size_t *out_len) {
   EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key, NULL);
   int ok = ctx != NULL && (encrypt ? EVP_PKEY_encrypt_init(ctx) : EVP_PKEY_decrypt_init(ctx)) && EVP_PKEY_CTX_set_rsa_padding(ctx, padding);
   if (ok && padding == RSA_PKCS1_OAEP_PADDING) ok = EVP_PKEY_CTX_set_rsa_oaep_md(ctx, kufuli_md(md)) && EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, kufuli_md(mgf1));
   if (ok) ok = encrypt ? EVP_PKEY_encrypt(ctx, out, out_len, in, n) : EVP_PKEY_decrypt(ctx, out, out_len, in, n);
   EVP_PKEY_CTX_free(ctx);
+  return ok;
+}
+
+// The interop block modes. cipher: 1 AES-128-ECB, 2 AES-256-ECB, 3 AES-256-CBC, 4 AES-256-CFB128, 5 3DES-ECB,
+// 6 AES-128-CBC, 7 AES-128-CFB128, each with PKCS#7 padding; CFB is a stream mode here, so its padding is applied by
+// the caller, as the JDK's AES/CFB/PKCS5Padding applies it.
+static const EVP_CIPHER *kufuli_block_cipher(int c) {
+  switch (c) {
+    case 1: return EVP_aes_128_ecb();
+    case 2: return EVP_aes_256_ecb();
+    case 3: return EVP_aes_256_cbc();
+    case 4: return EVP_aes_256_cfb128();
+    case 6: return EVP_aes_128_cbc();
+    case 7: return EVP_aes_128_cfb128();
+    default: return EVP_des_ede3_ecb();
+  }
+}
+// out holds at least n plus one block.
+int kufuli_block(int encrypt, int c, const uint8_t *key, const uint8_t *iv, const uint8_t *in, size_t n, uint8_t *out,
+                 size_t *out_len) {
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  int len1 = 0, len2 = 0;
+  int ok = ctx != NULL && EVP_CipherInit_ex(ctx, kufuli_block_cipher(c), NULL, key, iv, encrypt) &&
+           EVP_CipherUpdate(ctx, out, &len1, in, (int)n) && EVP_CipherFinal_ex(ctx, out + len1, &len2);
+  EVP_CIPHER_CTX_free(ctx);
+  *out_len = (size_t)(len1 + len2);
   return ok;
 }
 
@@ -385,8 +410,6 @@ int kufuli_page_open(const kufuli_pages *p, uint8_t *page, size_t size, const ui
   size_t body = size - KUFULI_PAGE_RESERVE, out_len = 0;
   uint8_t nonce[24];
   memcpy(nonce, page + body + 16, 24);
-  int ok = EVP_AEAD_CTX_open(&p->ctx, page, &out_len, body, nonce, 24, page, body + 16, identity, identity_len) &&
-           out_len == body;
-  if (!ok) OPENSSL_cleanse(page, body);
-  return ok;
+  // On a refusal aws-lc's open fills the body with zeros, as its header states.
+  return EVP_AEAD_CTX_open(&p->ctx, page, &out_len, body, nonce, 24, page, body + 16, identity, identity_len) && out_len == body;
 }

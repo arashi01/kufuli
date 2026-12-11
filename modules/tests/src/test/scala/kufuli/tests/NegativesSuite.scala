@@ -204,4 +204,42 @@ class NegativesSuite extends munit.FunSuite:
       def f(k: SecretKey[AES256GCM], b: SealedBox[AES256GCM]): boilerplate.effect.Eff[AuthFailed.type, boilerplate.Slice[boilerplate.Write]] = k.open(b, bytes(""))
     """))
   }
+
+  test("an interop block key cannot seal, an ECB key takes no IV, and a CBC key needs one") {
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[interop.AES256ECB]) = k.seal(bytes("x"), bytes(""))
+    """),
+            "seal"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[interop.AES256ECB]) = k.encrypt(bytes("iv"), bytes("x"))
+    """),
+            "IVSpec"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[interop.AES256CBC]) = k.encrypt(bytes("x"))
+    """),
+            "ECBSpec"
+    )
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      def f(e: SecretKey[interop.AES256ECB], c: SecretKey[interop.AES256CBC]) = (e.encrypt(bytes("x")), c.encrypt(bytes("iv"), bytes("x")))
+    """))
+  }
+
+  test("PKCS#1 v1.5 encrypts to a counterparty's key and has no decryption") {
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PrivateKey[RSA]) = k.decrypt(bytes("x"), interop.PKCS1v15)
+    """),
+            "decrypt"
+    )
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PublicKey[RSA]) = k.encrypt(bytes("x"), interop.PKCS1v15)
+    """))
+  }
 end NegativesSuite

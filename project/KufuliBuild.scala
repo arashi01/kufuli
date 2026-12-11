@@ -121,6 +121,9 @@ object KufuliBuild extends AutoPlugin:
     optimisation := (if sys.env.get("KUFULI_RELEASE_GATE").contains("true") then Optimisation.Full else Optimisation.Fast)
   )
 
+  // The organisation's own libraries are depended on at their `main`, which Central's snapshots carry.
+  override def projectSettings: Seq[Def.Setting[?]] = List(resolvers += Resolver.sonatypeCentralSnapshots)
+
   private def assertEscape(label: String, expected: String, output: String): Option[String] =
     if expected.isEmpty then if output.trim.isEmpty then None else Some(s"  - $label: expected a clean compile, got:\n${output.take(600)}")
     else if output.trim.isEmpty then Some(s"  - $label: expected the diagnostic to contain '$expected', but the compiler reported nothing")

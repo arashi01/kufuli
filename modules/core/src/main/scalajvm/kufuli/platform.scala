@@ -313,8 +313,9 @@ private[kufuli] object jca:
     )
   val rsaSigning: Signing[RSA] = signing[RSA](
     {
-      case Scheme.RSAPKCS1(h) => named(s"${hashName(h)}withRSA")
-      case Scheme.RSAPSS(h)   =>
+      case Scheme.RSAPKCS1(h)  => named(s"${hashName(h)}withRSA")
+      case Scheme.RSAPKCS1SHA1 => named("SHA1withRSA")
+      case Scheme.RSAPSS(h)    =>
         val s = named("RSASSA-PSS")
         s.setParameter(PSSParameterSpec(h.name, "MGF1", MGF1ParameterSpec(h.name), h.length, 1))
         s
@@ -409,15 +410,32 @@ private[kufuli] object jca:
   private def mgf(h: HashSpec[?]) = MGF1ParameterSpec(h.name)
   val rsaCrypt: RSACrypt = new RSACrypt:
     private def cipher(mode: Int, key: java.security.Key, scheme: RSAEncryption): Cipher =
-      val params = scheme match
-        case OAEP(h) => OAEPParameterSpec(h.name, "MGF1", mgf(h), PSource.PSpecified.DEFAULT)
-      val c = Cipher.getInstance("RSA/ECB/OAEPPadding").nn
-      c.init(mode, key, params)
+      val (transformation, params) = scheme match
+        case interop.PKCS1v15 => ("RSA/ECB/PKCS1Padding", None)
+        case interop.OAEPSHA1 =>
+          ("RSA/ECB/OAEPPadding", Some(OAEPParameterSpec("SHA-1", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT)))
+        case OAEP(h)          => ("RSA/ECB/OAEPPadding", Some(OAEPParameterSpec(h.name, "MGF1", mgf(h), PSource.PSpecified.DEFAULT)))
+        case OAEP.Split(h, m) => ("RSA/ECB/OAEPPadding", Some(OAEPParameterSpec(h.name, "MGF1", mgf(m), PSource.PSpecified.DEFAULT)))
+      val c = Cipher.getInstance(transformation).nn
+      params.fold(c.init(mode, key))(p => c.init(mode, key, p))
       c
     private[kufuli] def encrypt(key: PublicHandle, plaintext: Slice[Read], scheme: RSAEncryption): Array[Byte] =
       cipher(Cipher.ENCRYPT_MODE, key, scheme).doFinal(plaintext.toArray).nn
     private[kufuli] def decrypt(key: PrivateHandle, ciphertext: Slice[Read], scheme: RSAEncryption): Option[Array[Byte]] =
       scala.util.Try(cipher(Cipher.DECRYPT_MODE, key, scheme).doFinal(ciphertext.toArray).nn).toOption
+
+  val blocks: interop.Blocks = new interop.Blocks:
+    private def cipher(mode: Int, name: String, key: SecretHandle, iv: Option[Slice[Read]]): Cipher =
+      val c = Cipher.getInstance(name).nn
+      // DESede takes a key under its own JCA name: a short-lived copy under it, destroyed once the Cipher holds its own.
+      val k = if !name.startsWith("DESede") then key else key.copy("DESede")
+      try iv.fold(c.init(mode, k))(v => c.init(mode, k, IvParameterSpec(v.toArray)))
+      finally if k ne key then k.destroy()
+      c
+    private[kufuli] def encrypt(name: String, key: SecretHandle, iv: Option[Slice[Read]], data: Slice[Read]): Array[Byte] =
+      cipher(Cipher.ENCRYPT_MODE, name, key, iv).doFinal(data.toArray).nn
+    private[kufuli] def decrypt(name: String, key: SecretHandle, iv: Option[Slice[Read]], data: Slice[Read]): Option[Array[Byte]] =
+      scala.util.Try(cipher(Cipher.DECRYPT_MODE, name, key, iv).doFinal(data.toArray).nn).toOption
 
   // RFC 9001 5.4: the mask is the first 5 bytes of AES-ECB(hp, sample), or of ChaCha20(hp, counter = sample[0..4]
   // little-endian, nonce = sample[4..16]) over 5 zero bytes. Prepared once per protector: AES/ECB initialised once;
@@ -525,6 +543,10 @@ private[kufuli] trait WrapPlatform:
   given aes128kw: Wrap[AES128KW] = jca.wrap("AES/KW/NoPadding")
 private[kufuli] trait RSACryptPlatform:
   given rsaCrypt: RSACrypt = jca.rsaCrypt
+private[kufuli] trait SplitMGF1Platform:
+  given splitMGF1: SplitMGF1 = new SplitMGF1 {}
+private[kufuli] trait BlocksPlatform:
+  given blocks: interop.Blocks = jca.blocks
 // The page sealer is C over aws-lc: Scala Native only.
 private[kufuli] trait PageSealerPlatform
 private[kufuli] trait PageSealerTransfer

@@ -20,9 +20,10 @@ libraryDependencies += "africa.shuwari" %%% "kufuli" % "<version>"
 | ----------------- | ------------------------------------------------------------------------ |
 | `kufuli`          | Every primitive and the recipes, as direct (synchronous) operations.     |
 | `kufuli-effect`   | The same operations returning `boilerplate.effect.Eff`, on cats-effect.  |
-| `kufuli-jose`     | JWT and JWS, JWK sets, and COSE key import.                              |
+| `kufuli-jose`     | JWT and JWS, JWK sets, COSE, and signed update metadata.                 |
 | `kufuli-password` | Argon2id password hashing in the PHC string format.                      |
 | `kufuli-x509`     | Certificate path validation and stapled-OCSP verification.               |
+| `kufuli-testkit`  | A seeded `Random` that makes kufuli's output reproducible in tests.      |
 
 The Scala Native artifacts link aws-lc, and `kufuli-password` libargon2, provisioned with sbt-snx.
 
@@ -45,6 +46,16 @@ under its primary key and opens a box any key it holds sealed, so rotation is a 
 
 ```scala
 val ring = Keyring.of(KeyId(1) -> key2025).flatMap(_.rotated(KeyId(2) -> key2026))
+```
+
+Content larger than memory seals in segments, each opening only in order and under the stream's
+identity; the sealer's key ends with the final segment, and the opener's `finish` refuses a stream
+cut short:
+
+```scala
+val writer = Segments.sealer(key, Slice.of("backup 42".getBytes))   // writer.header is stored first
+val first  = writer.seal(Slice.of(chunk1), last = false)
+val second = writer.seal(Slice.of(chunk2), last = true)
 ```
 
 ## Sealing to a named reader
@@ -75,6 +86,21 @@ RSA names its size and its padding: `RSA.generate(RSA.bits(3072))`,
 `key.sign(data, Scheme.RSAPSS(SHA256))`. Keys enter through doors named by the format in hand -
 `PublicKey.parse(P256)(spki)`, `PublicKey.parse(Ed25519)(raw)`, `PrivateKey.parse(RSA)(pkcs8)`, and
 `PrivateKey.of(Ed25519)(seed)` for a key a seed determines.
+
+## Meeting a counterparty's format
+
+What a counterparty mandates and a design would not choose is reached only by naming an `interop`
+value, and no recipe accepts one:
+
+```scala
+val key = SecretKey.of(interop.AES256CBC)(Slice.of(keyBytes))
+key.encrypt(iv, Slice.of(payload))                      // Either[codec.Malformed, Bytes]: an IV of another length is refused
+publicKey.encrypt(Slice.of(password), interop.PKCS1v15) // to the counterparty's key; kufuli has no PKCS#1 v1.5 decryption
+privateKey.sign(Slice.of(invoice), interop.SHA1withRSA)
+```
+
+ECB keys (`AES128ECB`, `AES256ECB`, `TDEA`) take no IV and CBC and CFB keys need one, each as its
+type says. `OAEP(SHA256)`, `interop.OAEPSHA1` and `OAEP.Split(SHA256, SHA1)` name OAEP's hashes.
 
 ## Running a record protocol
 
@@ -138,21 +164,79 @@ yield who
 
 An HMAC key under its hash's length is refused for HS256, HS384 and HS512 (RFC 7518 3.2).
 
+## Verifying signed updates
+
+`Update` verifies update metadata on TUF's model: a root names keys, each with the COSE algorithm it
+signs under, and roles, each a threshold of those keys. A program ships its first root and persists
+`Trusted.bytes` after each rotation:
+
+```scala
+import kufuli.jose.*
+
+for
+  trusted <- Update.trust(Slice.of(shippedRoot))
+  rotated <- trusted.rotate(Slice.of(nextRoot))                // signed by both roots' thresholds
+  release <- rotated.admit(Slice.of(offered), "release", installed, now)
+yield release.payload                                          // the role's content, the program's to read
+```
+
+`admit` takes only a set newer than the one installed, unexpired under an unexpired root; `load`
+verifies the installed set at start under today's keys, with no expiry gate. Metadata is COSE_Sign
+over deterministic CBOR, signed in two phases: `Update.prepare` gives each key's `input`, and
+`complete` takes each holder's signature.
+
+`CoseSign1.prepare(alg, claim, x5chain)` writes C2PA 2.4's claim signature: COSE_Sign1, the claim
+detached and the certificate chain protected. `complete(signature, unprotected, reserved)` adds the
+time-stamp and the OCSP responses and fills the space reserved for it exactly, and
+`CoseSign1.placeholder(reserved)` is the structure that holds that space before the claim is signed.
+
 ## Hashing passwords
 
-Verification takes the current policy and says when a stored hash should be recomputed:
+`Password.hash` stores Argon2id as a PHC string; verification takes the current policy and says when
+a stored hash should be recomputed:
 
 ```scala
 import kufuli.password.*
 
-for
-  stored  <- "correct horse battery staple".hash(Argon2Params.interactive)
-  outcome <- "correct horse battery staple".verify(against = stored, policy = Argon2Params.default)
-yield outcome match
-  case PasswordCheck.Rejected              => // refuse the login
-  case PasswordCheck.Verified(Some(newer)) => // accept, then rehash under `newer`
-  case PasswordCheck.Verified(None)        => // accept
+val column = Password.hash(Slice.of(password), Argon2Params.default).value   // the text to store
+
+PasswordHash.parse(column).map(Password.verify(Slice.of(attempt), _, Argon2Params.default)) match
+  case Left(MalformedHash)                        => // the stored column is corrupt
+  case Right(PasswordCheck.Rejected)              => // refuse the login
+  case Right(PasswordCheck.Verified(Some(newer))) => // accept, then rehash under `newer`
+  case Right(PasswordCheck.Verified(None))        => // accept
 ```
+
+`Argon2Params.of(Measure.Mebibyte(64), 3, 4)`, with world-quantity's `Measure`, names a cost, up to
+4 GiB of memory and 1,024 passes; a stored hash's text chooses what its verification costs, so it is
+read only through `parse`.
+`Argon2.deriveKey(AES256KW)(words, salt, params)` derives a key from a person's words, with a salt of
+at least 8 bytes stored beside what the key protects.
+
+A hash imported from another system is verified once and replaced: `ImportedHash.parse(stored)` reads
+Django's PBKDF2 on every platform and bcrypt on the JVM; elsewhere a bcrypt hash verifies as
+`UnsupportedHash`. Every match names the policy to rehash under. `import
+kufuli.password.effect.given` selects the effect form of each operation.
+
+## Reproducing output in tests
+
+Every draw kufuli makes - a symmetric key, a nonce, a salt, an escrow share, HPKE's ephemeral key -
+comes from the `Random` in scope, so a test that supplies the testkit's source gets the same bytes on
+every platform for the same seed and the same order of draws:
+
+```scala
+libraryDependencies += "africa.shuwari" %%% "kufuli-testkit" % "<version>" % Test
+```
+
+```scala
+import kufuli.testkit.DRBG
+
+given Random = DRBG(Slice.of("fixture".getBytes))
+val box = key.seal(Slice.of(record), aad)   // the same box on every run
+```
+
+A key pair is the back end's own and the page sealer draws its nonces in C, so neither draws from it;
+a fixed pair comes from `PrivateKey.of(alg)(seed)`.
 
 ## Platform capabilities
 
@@ -165,8 +249,10 @@ yield outcome match
 | Record ciphers and QUIC header protection                      | yes | yes  |  yes   |
 | ECDSA and ECDH on secp256k1, Keccak-256, AES-256-GCM-SIV       | no  | yes  |  yes   |
 | A public key derived from its private key                      | no  | yes  |  yes   |
+| OAEP with a separate MGF1 hash (`OAEP.Split`)                  | yes |  no  |  yes   |
 | XChaCha20-Poly1305, the page sealer                            | no  |  no  |  yes   |
 | Argon2id                                                       | yes | yes  |  yes   |
+| bcrypt, for imported password hashes                           | yes |  no  |   no   |
 
 ## Requirements
 

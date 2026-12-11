@@ -20,6 +20,8 @@
  */
 package kufuli
 
+import scala.annotation.targetName
+
 import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.Write
@@ -52,8 +54,11 @@ object PrivateKey:
     def signer(scheme: Scheme[A])(using s: Signing[A]): Signer[A] = Signer(k, scheme)
 
   extension (k: PrivateKey[RSA])
-    /** RSA-OAEP decryption; a failure says nothing more, and no PKCS#1 v1.5 decryption exists. */
-    def decrypt(ciphertext: Slice[Read], scheme: OAEP)(using c: RSACrypt): Either[AuthFailed.type, Slice[Write]] =
+    /** OAEP decryption; a failure says nothing more, and no PKCS#1 v1.5 decryption exists. */
+    def decrypt(ciphertext: Slice[Read], scheme: OAEP | interop.OAEPSHA1.type)(using c: RSACrypt): Either[AuthFailed.type, Slice[Write]] =
+      k.use(h => c.decrypt(h, ciphertext, scheme)).map(Slice.of(_)).toRight(AuthFailed)
+    @targetName("decryptSplit")
+    def decrypt(ciphertext: Slice[Read], scheme: OAEP.Split)(using c: RSACrypt)(using SplitMGF1): Either[AuthFailed.type, Slice[Write]] =
       k.use(h => c.decrypt(h, ciphertext, scheme)).map(Slice.of(_)).toRight(AuthFailed)
 
   extension [A <: AgreementAlgorithm](k: PrivateKey[A])

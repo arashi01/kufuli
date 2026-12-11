@@ -44,8 +44,12 @@ object PublicKey:
     def verifier(scheme: Scheme[A])(using s: Signing[A]): Verifier[A] = Verifier(k, scheme)
 
   extension (k: PublicKey[RSA])
-    /** RSA-OAEP encryption to this key. */
-    def encrypt(plaintext: Slice[Read], scheme: OAEP)(using c: RSACrypt): boilerplate.Bytes =
+    /** RSA encryption to this key: OAEP, or a form a counterparty mandates (`interop`). */
+    def encrypt(plaintext: Slice[Read], scheme: OAEP | interop.PKCS1v15.type | interop.OAEPSHA1.type)(using
+      c: RSACrypt): boilerplate.Bytes =
+      boilerplate.Bytes(k.use(h => c.encrypt(h, plaintext, scheme)))
+    @targetName("encryptSplit")
+    def encrypt(plaintext: Slice[Read], scheme: OAEP.Split)(using c: RSACrypt)(using SplitMGF1): boilerplate.Bytes =
       boilerplate.Bytes(k.use(h => c.encrypt(h, plaintext, scheme)))
 
   extension [K <: KemAlgorithm](k: PublicKey[K])

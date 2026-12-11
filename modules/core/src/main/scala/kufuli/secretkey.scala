@@ -26,6 +26,7 @@ import boilerplate.Bytes
 import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.Write
+import boilerplate.codec
 
 /** A symmetric key of algorithm `A`: on the JVM kufuli's own JCA `SecretKey`, wiped at `destroy`;
   * on Node a `KeyObject`; on Native boilerplate `Secret` bytes. Its bytes never leave except by
@@ -48,6 +49,10 @@ object SecretKey:
       if spec.admits(bytes.length) then Right(adopt(bytes.toArray)) else Left(InvalidKey.WrongLength(spec.hash.length, bytes.length))
     @targetName("ofWrap")
     def of[W <: WrapAlgorithm](spec: WrapSpec[W])(bytes: Slice[Read]): Either[InvalidKey, SecretKey[W]] = SecretKey.of(spec.keyLength, bytes)
+    @targetName("ofBlock")
+    def of[B <: SymmetricAlgorithm](spec: interop.BlockSpec[B])(bytes: Slice[Read]): Either[InvalidKey, SecretKey[B]] =
+      SecretKey.of(spec.keyLength, bytes)
+  end extension
 
   extension [A <: SymmetricAlgorithm](k: SecretKey[A])
     private[kufuli] def use[B](f: SecretHandle => B): B = k.use(f)
@@ -118,6 +123,27 @@ object SecretKey:
             Slice.of(bytes).wipe()
             Left(InvalidKey.WrongLength(as.keyLength, bytes.length))
         }
+  end extension
+
+  // ECB and the IV modes are separate spec types, so the call that fits the mode is the only one that compiles; a
+  // wire IV of the wrong length is a typed refusal.
+  extension [B <: SymmetricAlgorithm](k: SecretKey[B])
+    @targetName("encryptECB")
+    def encrypt(plaintext: Slice[Read])(using spec: interop.ECBSpec[B], b: interop.Blocks): Bytes =
+      Bytes(k.use(h => b.encrypt(spec.name, h, None, plaintext)))
+    @targetName("decryptECB")
+    def decrypt(ciphertext: Slice[Read])(using spec: interop.ECBSpec[B], b: interop.Blocks): Either[codec.Malformed, Slice[Write]] =
+      k.use(h => b.decrypt(spec.name, h, None, ciphertext)).map(Slice.of(_)).toRight(codec.Malformed("padding"))
+    @targetName("encryptIV")
+    def encrypt(iv: Slice[Read], plaintext: Slice[Read])(using spec: interop.IVSpec[B], b: interop.Blocks): Either[codec.Malformed, Bytes] =
+      if iv.length != spec.ivLength then Left(codec.Malformed(s"this mode's IV is ${spec.ivLength} bytes"))
+      else Right(Bytes(k.use(h => b.encrypt(spec.name, h, Some(iv), plaintext))))
+    @targetName("decryptIV")
+    def decrypt(iv: Slice[Read], ciphertext: Slice[Read])(using
+      spec: interop.IVSpec[B],
+      b: interop.Blocks): Either[codec.Malformed, Slice[Write]] =
+      if iv.length != spec.ivLength then Left(codec.Malformed(s"this mode's IV is ${spec.ivLength} bytes"))
+      else k.use(h => b.decrypt(spec.name, h, Some(iv), ciphertext)).map(Slice.of(_)).toRight(codec.Malformed("padding"))
   end extension
 end SecretKey
 

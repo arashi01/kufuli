@@ -20,78 +20,61 @@
  */
 package kufuli.tests
 
+import scala.util.Try
+
 import boilerplate.Slice
-import boilerplate.effect.*
-import cats.effect.IO
+import world.quantity.Measure
 
 import kufuli.*
 import kufuli.password.*
 import kufuli.tests.support.*
 
-class EnvelopeSuite extends munit.CatsEffectSuite:
+class EnvelopeSuite extends munit.FunSuite:
 
-  private val passphrase = Slice.of("password".getBytes)
+  private val passphrase = bytes("password")
   private val salt = Slice.of(Array.fill[Byte](16)(0x02))
-  private val params = Argon2Params.of(512, 3, 1).toOption.get
-  private val declaration = Slice.of("secret:billing/api-token".getBytes)
+  private val params = got(Argon2Params.of(Measure.Kibibyte(512), 3, 1))
+  private val declaration = bytes("secret:billing/api-token")
 
-  test("a passphrase-derived key is anchored to the argon2id reference vector on every backend") {
-    // The tag is HMAC-SHA256 over "kufuli-derive-kat" under the PUBLISHED argon2id vector output
-    // (the PasswordVectorSuite vector), computed with independent tooling. One expectation for all
-    // three rows, so a divergent backend fails its own lane.
-    for
-      key <- expectRight("derive")(Argon2.deriveKey(passphrase, salt, params, HMAC(SHA256)))
-      tag <- IO.delay(key.tag(Slice.of("kufuli-derive-kat".getBytes)))
-      _ <- check(
-             tag.bytes.toSlice.toArray.map(b => f"${b & 0xff}%02x").mkString ==
-               "e65a2d72f6b62a35a9436b88e77d3c7634cd0e0e92440c9f79e587149c267d13",
-             "derived-key tag matches the vector-anchored expectation"
-           )
-    yield ()
+  test("a passphrase-derived key is OpenSSL 3.5's Argon2id vector on every platform") {
+    // The tag is HMAC-SHA-256 over "kufuli-derive-kat" under the key OpenSSL 3.5 derives from these inputs
+    // (cc9ddc55...ed52170), computed apart from kufuli.
+    val key = got(Argon2.deriveKey(HMAC(SHA256))(passphrase, salt, params))
+    assertEquals(hexOf(key.tag(bytes("kufuli-derive-kat")).bytes.toSlice),
+                 "e65a2d72f6b62a35a9436b88e77d3c7634cd0e0e92440c9f79e587149c267d13"
+    )
   }
 
-  test("the envelope round-trips across a simulated restart, and the declaration AAD detects a swap") {
-    for
-      root <- expectRight("root")(Argon2.deriveKey(passphrase, salt, params, AES256KW))
-      dataKey <- IO.delay(AES256GCM.generate())
-      wrapped <- expectRight("wrap")(root.wrap(dataKey))
-      box <- IO.delay(dataKey.seal(Slice.of("db-password-value".getBytes), declaration))
-      root2 <- expectRight("re-derive")(Argon2.deriveKey(passphrase, salt, params, AES256KW))
-      dk2 <- expectRight("unwrap")(root2.unwrap(wrapped.toSlice, AES256GCM))
-      opened <- expectRight("open")(dk2.open(box, declaration))
-      _ <- check(java.util.Arrays.equals(opened.toArray, "db-password-value".getBytes), "round trip across restart")
-      swapped <- IO.pure(dk2.open(box, Slice.of("secret:other/declaration".getBytes)))
-      _ <- check(swapped == Left(AuthFailed), "a ciphertext swapped between declarations fails authentication")
-    yield ()
+  test("an envelope opens after a restart re-derives its root, and the declaration's AAD detects a swap") {
+    val root = got(Argon2.deriveKey(AES256KW)(passphrase, salt, params))
+    val dataKey = AES256GCM.generate()
+    val wrapped = got(root.wrap(dataKey))
+    val box = dataKey.seal(bytes("db-password-value"), declaration)
+    val again = got(Argon2.deriveKey(AES256KW)(passphrase, salt, params))
+    val unwrapped = got(again.unwrap(wrapped.toSlice, AES256GCM))
+    assertEquals(unwrapped.open(box, declaration).map(same(_, bytes("db-password-value"))), Right(true))
+    assertEquals(unwrapped.open(box, bytes("secret:other/declaration")).map(_ => ()), Left(AuthFailed))
   }
 
-  test("a wrong passphrase derives a key that fails closed at unwrap") {
-    for
-      root <- expectRight("root")(Argon2.deriveKey(passphrase, salt, params, AES256KW))
-      dataKey <- IO.delay(AES256GCM.generate())
-      wrapped <- expectRight("wrap")(root.wrap(dataKey))
-      other <- expectRight("other root")(Argon2.deriveKey(Slice.of("not the passphrase".getBytes), salt, params, AES256KW))
-      bad <- IO.pure(other.unwrap(wrapped.toSlice, AES256GCM))
-      _ <- check(bad.isLeft, s"a wrong root refuses the wrapped key, got $bad")
-    yield ()
+  test("a wrong passphrase derives a root that refuses the wrapped key") {
+    val wrapped = got(got(Argon2.deriveKey(AES256KW)(passphrase, salt, params)).wrap(AES256GCM.generate()))
+    val other = got(Argon2.deriveKey(AES256KW)(bytes("not the passphrase"), salt, params))
+    assert(other.unwrap(wrapped.toSlice, AES256GCM).isLeft)
   }
 
-  test("the argon2 salt floor is a typed refusal, not a raise") {
-    Argon2
-      .deriveKey(passphrase, Slice.of("shrt".getBytes), params, AES256KW)
-      .either
-      .absolve
-      .flatMap(r => check(r == Left(InvalidParams), s"a sub-floor salt is InvalidParams, got $r"))
+  test("a salt under libargon2's 8-byte floor is InvalidParams on every door, and 8 bytes derive") {
+    val short = Slice.of(Array.fill[Byte](7)(0x02))
+    assertEquals(Argon2.deriveKey(AES256KW)(passphrase, short, params).map(_ => ()), Left(InvalidParams))
+    assertEquals(Argon2.deriveKey(AES256GCM)(passphrase, short, params).map(_ => ()), Left(InvalidParams))
+    assertEquals(Argon2.deriveKey(HMAC(SHA256))(passphrase, short, params).map(_ => ()), Left(InvalidParams))
+    assert(Argon2.deriveKey(AES256KW)(passphrase, Slice.of(Array.fill[Byte](8)(0x02)), params).isRight)
   }
 
-  test("a borrowing module applies a key through a handle; after destroy the handle raises") {
-    for
-      key <- expectRight("key")(SecretKey.of(HMAC(SHA256))(Slice.of(Array.tabulate[Byte](32)(i => (i * 5).toByte))))
-      tag <- IO.delay(key.authenticator().tag(Slice.of("audit-line".getBytes)))
-      _ <- expectRight("verify")(key.verify(Slice.of("audit-line".getBytes), tag))
-      _ <- IO.delay(key.destroy())
-      late <- IO.delay(key.authenticator().tag(Slice.of("late".getBytes))).attempt
-      _ <- check(late.isLeft, "the release-ordering contract: a destroyed key's handle raises, never signs")
-    yield ()
+  test("a module given an authenticator tags through it, and after the key's destroy the authenticator raises") {
+    val key = got(SecretKey.of(HMAC(SHA256))(Slice.of(Array.tabulate[Byte](32)(i => (i * 5).toByte))))
+    val tag = key.authenticator().tag(bytes("audit-line"))
+    assertEquals(key.verify(bytes("audit-line"), tag), Right(()))
+    key.destroy()
+    assert(Try(key.authenticator().tag(bytes("late"))).isFailure)
   }
 end EnvelopeSuite

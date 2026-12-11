@@ -32,6 +32,22 @@ object Probe:
   /** X25519's low-order point 0 as an SPKI: the SPKI door must refuse it as the raw door does. */
   def zeroX25519Spki: SPKI = SPKI(Slice.of(DER.spkiOf(DER.Alg.X25519, new Array[Byte](32))))
 
+  /** An ML-DSA public key's SubjectPublicKeyInfo from its raw bytes, at security level 44, 65 or 87. */
+  def mldsaSpki(level: Int, raw: Array[Byte]): Array[Byte] =
+    val alg = level match
+      case 44 => DER.Alg.MLDSA44
+      case 65 => DER.Alg.MLDSA65
+      case _  => DER.Alg.MLDSA87
+    DER.spkiOf(alg, raw)
+
+  /** A platform's signing, counting the verifications it runs. */
+  def countingSigning[A <: SignatureAlgorithm](n: java.util.concurrent.atomic.AtomicInteger, inner: Signing[A]): Signing[A] =
+    new Signing[A]:
+      private[kufuli] def sign(key: PrivateHandle, data: Slice[Read], scheme: Scheme[A]): Array[Byte] = inner.sign(key, data, scheme)
+      private[kufuli] def verify(key: PublicHandle, data: Slice[Read], signature: Slice[Read], scheme: Scheme[A]): Boolean =
+        val _ = n.incrementAndGet()
+        inner.verify(key, data, signature, scheme)
+
   /** The platform's KDF, recording the thread PBKDF2 runs on. */
   def recordingKdf(seen: AtomicReference[String]): KDF =
     val k = summon[KDF]

@@ -20,19 +20,24 @@
  */
 package kufuli
 
-import scala.annotation.implicitNotFound
+import scala.scalanative.unsafe.*
+import scala.scalanative.unsigned.*
 
-import boilerplate.Read
 import boilerplate.Slice
 
-/** RSA encryption: OAEP (RFC 8017 7.1), with MGF1 over the OAEP hash. */
-sealed trait RSAEncryption
-object RSAEncryption:
-  given canEqual: CanEqual[RSAEncryption, RSAEncryption] = CanEqual.derived
-final case class OAEP(hash: HashSpec[? <: SHA2]) extends RSAEncryption
-
-@implicitNotFound("RSA encryption is not provided by this kufuli back end")
-trait RSACrypt:
-  private[kufuli] def encrypt(key: PublicHandle, plaintext: Slice[Read], scheme: RSAEncryption): Array[Byte]
-  private[kufuli] def decrypt(key: PrivateHandle, ciphertext: Slice[Read], scheme: RSAEncryption): Option[Array[Byte]]
-object RSACrypt extends RSACryptPlatform
+/** RSA without padding, as a counterparty's own decryption sees a ciphertext before it removes the
+  * padding.
+  */
+object RsaProbe:
+  // aws-lc's RSA_NO_PADDING.
+  private val noPadding = 3
+  def raw(key: PrivateKey[RSA], ciphertext: Array[Byte]): Array[Byte] =
+    val out = new Array[Byte](ciphertext.length)
+    val n = stackalloc[CSize]()
+    !n = out.length.toCSize
+    val rc = PrivateKey.use(key)(h =>
+      shim.kufuli_rsa_crypt(0, h, noPadding, 0, 0, awslc.ptr(Slice.of(ciphertext)), ciphertext.length.toCSize, out.at(0), n)
+    )
+    assert(rc == 1, "raw RSA decryption refused")
+    out.take((!n).toInt)
+end RsaProbe

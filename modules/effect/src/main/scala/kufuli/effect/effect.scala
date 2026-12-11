@@ -198,7 +198,7 @@ given tier: EffectTier:
     def expandLabel(hash: HashSpec[? <: SHA2], prk: PRK, label: String, context: Slice[Read], length: Int)(using KDF): UEff[Slice[Write]] =
       Eff.suspend(HKDF.expandLabel(HKDF)(hash, prk, label, context, length))
   extension (p: PBKDF2.type)
-    def derive(hash: HashSpec[? <: SHA2], password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int)(using
+    def derive(hash: HashSpec[? <: SHA2 | SHA1], password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int)(using
       KDF): UEff[Slice[Write]] =
       Eff.suspendBlocking(PBKDF2.derive(PBKDF2)(hash, password, salt, iterations, length))
   extension (z: SharedSecret)
@@ -265,6 +265,18 @@ given tier: EffectTier:
       MAC[SHA256],
       Wrap[AES256KWP]
     ): Eff[AuthFailed.type | InvalidKey, SecretKey[A]] = Eff.delay(Escrow.recover(Escrow)(record, keeper, organisationShare, as))
+  end extension
+  extension (s: Segments.type)
+    def sealer[A <: AeadAlgorithm](
+      key: SecretKey[A],
+      identity: Slice[Read])(using AEAD[A], MAC[SHA256], Random, KDF, AeadSpec[A]): EffResource[Nothing, Segments.Sealer[A]] =
+      EffResource.make(Eff.suspend(Segments.sealer(Segments)(key, identity)))(x => Eff.suspend(x.close()))
+    def opener[A <: AeadAlgorithm](key: SecretKey[A], header: Slice[Read], identity: Slice[Read])(using
+      AEAD[A],
+      MAC[SHA256],
+      KDF,
+      AeadSpec[A]): EffResource[Nothing, Segments.Opener[A]] =
+      EffResource.make(Eff.suspend(Segments.opener(Segments)(key, header, identity)))(x => Eff.suspend(x.close()))
   end extension
   extension (door: PageSealer.type)
     def prepare(key: SecretKey[XChaCha20Poly1305])(using PageSealer.Engines): EffResource[Nothing, PageSealer] =
