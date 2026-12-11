@@ -35,14 +35,16 @@ tree.
 
 Test sources are split by the rows that can run them:
 
-| directory         | rows                       |
-| ----------------- | -------------------------- |
-| `src/test/scala`  | JVM, Node, Native, browser |
-| `src/test/kat`    | JVM, Node, Native          |
-| `src/test/misuse` | Native                     |
+| directory                | rows              |
+| ------------------------ | ----------------- |
+| `src/test/scala`         | JVM, Node, Native |
+| `src/test/scalajvm`      | JVM               |
+| `src/test/scalajs-node`  | Node              |
+| `src/test/scalanative`   | Native            |
+| `src/test/scala-derives` | Node, Native      |
 
-The browser row is stub-backed, so nothing reaching a provider is added to it. `misuse` is Native
-alone because aws-lc is the only backend carrying XChaCha20-Poly1305 and AES-256-GCM-SIV.
+`scala-derives` holds the cases for a public key derived from its private key, which Node and aws-lc
+provide and the JDK's API does not.
 
 ## Gates
 

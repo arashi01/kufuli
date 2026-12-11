@@ -25,8 +25,7 @@ import scala.annotation.tailrec
 import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.ValueCodec
-
-import kufuli.Malformed
+import boilerplate.codec
 
 // IPv4 occupies `lo`'s low 32 bits and IPv6 both words, so equality is value equality: an
 // IArray-backed address would compare by reference under the derived CanEqual.
@@ -43,21 +42,21 @@ object IpAddress:
   /** Parses a presentation-form address - a dotted quad, or RFC 4291 IPv6 text with `::`
     * compression and an optional trailing dotted quad, enclosing brackets accepted.
     */
-  def parse(text: String): Either[Malformed, IpAddress] =
+  def parse(text: String): Either[codec.Malformed, IpAddress] =
     val bare =
       if text.length >= 2 && text.charAt(0) == '[' && text.charAt(text.length - 1) == ']' then text.substring(1, text.length - 1)
       else text
     val parsed = if bare.indexOf(':') >= 0 then ipv6(bare) else ipv4(bare).map(v => IpBits(0L, v, v6 = false))
-    parsed.toRight(Malformed)
+    parsed.toRight(codec.Malformed("not an IPv4 or IPv6 address"))
 
   /** The wire-text contract: decode IS `parse`, encode the canonical presentation text. */
-  given valueCodec: ValueCodec.Aux[IpAddress, Malformed] = ValueCodec(parse, render)
+  given valueCodec: ValueCodec.Aux[IpAddress, codec.Malformed] = ValueCodec(parse, render)
 
   /** Wraps the 4 or 16 address octets an iPAddress SAN or a TLS peer address supplies. */
-  def of(bytes: Slice[Read]): Either[Malformed, IpAddress] =
+  def of(bytes: Slice[Read]): Either[codec.Malformed, IpAddress] =
     if bytes.length == 4 then Right(IpBits(0L, bigEndian(bytes, 0, 4), v6 = false))
     else if bytes.length == 16 then Right(IpBits(bigEndian(bytes, 0, 8), bigEndian(bytes, 8, 8), v6 = true))
-    else Left(Malformed)
+    else Left(codec.Malformed("an IP address is 4 or 16 octets"))
 
   private[x509] def wrap(packed: IpBits): IpAddress = packed
 
@@ -163,14 +162,14 @@ object ServerId:
   /** Classifies a peer identity: a bracketed or colon-bearing literal is IPv6, four dot-separated
     * decimal octets are IPv4, anything else must parse as a DNS name.
     */
-  def parse(text: String): Either[Malformed, ServerId] =
+  def parse(text: String): Either[codec.Malformed, ServerId] =
     if text.startsWith("[") || text.indexOf(':') >= 0 || dottedQuadShape(text) then IpAddress.parse(text).map(ServerId.Ip(_))
     else Hostname.parse(text).map(ServerId.Dns(_))
 
   /** The wire-text contract: decode IS `parse` (the ONE audited RFC 9525 classifier), encode the
     * identity's canonical text.
     */
-  given valueCodec: ValueCodec.Aux[ServerId, Malformed] = ValueCodec(
+  given valueCodec: ValueCodec.Aux[ServerId, codec.Malformed] = ValueCodec(
     parse,
     { case ServerId.Dns(h) => Hostname.value(h); case ServerId.Ip(a) => IpAddress.value(a) }
   )

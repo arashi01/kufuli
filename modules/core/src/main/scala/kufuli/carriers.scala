@@ -18,10 +18,10 @@
  * IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
-// The two carriers whose byte view is PUBLIC live here alone, because the file-level
-// capture-checking import that makes their `Slice^` continuations enforceable also withholds the
-// file from the formatters - so the cost stays off the rest of the surface. Enforcement is
-// non-viral: a consumer compiled without the import sees ordinary function types.
+// The carriers whose view is a secret live here alone: the file-level capture-checking import that
+// makes their `Slice^` continuations enforceable also withholds the file from the formatters, so the
+// cost stays off the rest of the surface. Enforcement is non-viral: a consumer compiled without the
+// import sees ordinary function types.
 package kufuli
 
 import scala.annotation.targetName
@@ -30,59 +30,74 @@ import scala.language.experimental.captureChecking
 import boilerplate.Read
 import boilerplate.Secret
 import boilerplate.Slice
-import boilerplate.effect.Eff
-import boilerplate.effect.UEff
-import boilerplate.effect.useEff as secretUseEff
+import boilerplate.Write
 
-/** A shared secret from key agreement or KEM decapsulation, never exposed raw: the bytes are
-  * reachable only inside `use` or `useEff`, and `destroy` erases them.
+/** A shared secret from key agreement or KEM decapsulation, never exposed raw: its bytes are reachable
+  * only inside `use`, and `destroy` erases them.
   */
 opaque type SharedSecret = Secret
 object SharedSecret:
-  private[kufuli] def unsafe(bytes: Array[Byte]): SharedSecret =
-    val s = Secret.fill(bytes.length) { dst =>
-      val _ = Slice.of(bytes).copyInto(dst)
-    }
-    Slice.of(bytes).wipe()
-    s
+  private[kufuli] def adopt(a: Array[Byte]): SharedSecret = Secret.adopt(Slice.of(a))
   extension (z: SharedSecret)
-    private[kufuli] def read[A](f: Slice[Read]^ => A): A = Secret.use(z)(f)
+    /** Borrows the bytes for `f`; a concurrent `destroy` waits for the borrow to end. */
+    def use[A](f: Slice[Read]^ => A): A = Secret.use(z)(f)
+    def destroy(): Unit = Secret.destroy(z)()
 
-    /** Borrows the live bytes for `f` under the read guard, so a concurrent `destroy` raises on its
-      * own side rather than erasing mid-read.
-      */
-    def use[A](f: Slice[Read]^ => A): UEff[A] = Eff.suspend(Secret.use(z)(f))
-
-    /** As [[use]], holding the guard across the returned effect rather than only across the call. */
-    def useEff[E <: Throwable, A](f: Slice[Read]^ => Eff[E, A]): Eff[E, A] = secretUseEff(z)(f)
-    def destroy: UEff[Unit] = Eff.suspend(Secret.destroy(z)())
-
-    /** One-shot extract-then-expand to a key of algorithm `A` - the common non-TLS derivation. */
-    def deriveKey[A <: SymmetricAlgorithm](hash: Sha2, salt: Slice[Read], info: Slice[Read], as: SymmetricSpec[A])(using
-      KDF
-    ): UEff[SecretKey[A]] =
-      // The PRK is full key material and the expand can fail or be cancelled, so its destruction is
-      // a finaliser rather than a step on the success path.
-      HKDF.extractFrom(hash, salt, z).flatMap(prk => HKDF.expandKey(hash, prk, info, as).guarantee(prk.destroy))
+    /** Extract then expand to a key of algorithm `A`: the common derivation after agreement. */
+    def deriveKey[A <: AeadAlgorithm](hash: HashSpec[? <: SHA2], salt: Slice[Read], info: Slice[Read], as: AeadSpec[A])(using k: KDF): SecretKey[A] =
+      val prk = Secret.use(z)(ikm => k.extract(hash, salt, ikm))
+      try SecretKey.adopt(k.expand(hash, Slice.of(prk), info, as.keyLength))
+      finally Slice.of(prk).wipe()
   end extension
 end SharedSecret
 
-/** An HKDF pseudo-random key; wipeable and scoped like [[SharedSecret]]. */
+/** An HKDF pseudorandom key; erasable and borrowed like [[SharedSecret]]. */
 opaque type PRK = Secret
 object PRK:
-  private[kufuli] def unsafe(bytes: Array[Byte]): PRK =
-    val s = Secret.fill(bytes.length) { dst =>
-      val _ = Slice.of(bytes).copyInto(dst)
-    }
-    Slice.of(bytes).wipe()
-    s
+  private[kufuli] def adopt(a: Array[Byte]): PRK = Secret.adopt(Slice.of(a))
   extension (p: PRK)
-    private[kufuli] def read[A](f: Slice[Read]^ => A): A = Secret.use(p)(f)
     @targetName("usePrk")
-    def use[A](f: Slice[Read]^ => A): UEff[A] = Eff.suspend(Secret.use(p)(f))
-    @targetName("useEffPrk")
-    def useEff[E <: Throwable, A](f: Slice[Read]^ => Eff[E, A]): Eff[E, A] = secretUseEff(p)(f)
+    def use[A](f: Slice[Read]^ => A): A = Secret.use(p)(f)
     @targetName("destroyPrk")
-    def destroy: UEff[Unit] = Eff.suspend(Secret.destroy(p)())
-  end extension
+    def destroy(): Unit = Secret.destroy(p)()
 end PRK
+
+/** HKDF (RFC 5869) with Extract and Expand apart, as the TLS and QUIC schedules need, and Expand-Label
+  * (RFC 8446 7.1) owned here so its layout is written once.
+  */
+object HKDF:
+  extension (h: HKDF.type)
+    def extract(hash: HashSpec[? <: SHA2], salt: Slice[Read], ikm: Slice[Read])(using k: KDF): PRK = PRK.adopt(k.extract(hash, salt, ikm))
+
+    /** Raw output in a buffer the caller owns and wipes. */
+    def expand(hash: HashSpec[? <: SHA2], prk: PRK, info: Slice[Read], length: Int)(using k: KDF): Slice[Write] =
+      require(length > 0 && length <= 255 * hash.length, "HKDF output length")
+      Slice.of(prk.use(p => k.expand(hash, p, info, length)))
+    def expandLabel(hash: HashSpec[? <: SHA2], prk: PRK, label: String, context: Slice[Read], length: Int)(using KDF): Slice[Write] =
+      HKDF.expand(hash, prk, HKDF.label(label, context, length), length)
+
+  private[kufuli] def label(label: String, context: Slice[Read], length: Int): Slice[Read] =
+    // RFC 8446 7.1's labels are ASCII, and one character outside it would be written as '?', so two
+    // labels would derive one key; labels are protocols' constants, so it is a programmer error.
+    require(label.forall(_ < 0x80), "an HKDF label is ASCII (RFC 8446 7.1)")
+    val full = ("tls13 " + label).getBytes("US-ASCII").nn
+    require(full.length <= 255 && context.length <= 255, "expand-label bounds")
+    val out = new Array[Byte](4 + full.length + context.length)
+    val s = Slice.of(out)
+    s.writeBE[Short](0, length.toShort)
+    out(2) = full.length.toByte
+    val _ = Slice.of(full).copyInto(s.drop(3))
+    out(3 + full.length) = context.length.toByte
+    val _ = context.copyInto(s.drop(4 + full.length))
+    s
+end HKDF
+
+/** PBKDF2 (RFC 8018) over HMAC: SCRAM's `Hi` and legacy formats; never new password storage, which
+  * kufuli-password owns. Composed over HMAC where a back end's own PBKDF2 cannot take a byte password.
+  */
+object PBKDF2:
+  extension (p: PBKDF2.type)
+    /** Derived octets in a buffer the caller owns and wipes. */
+    def derive(hash: HashSpec[? <: SHA2], password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int)(using k: KDF): Slice[Write] =
+      require(iterations >= 1 && length > 0 && length <= 255 * hash.length, "PBKDF2 parameters")
+      Slice.of(k.pbkdf2(hash, password, salt, iterations, length))

@@ -18,61 +18,421 @@
  * IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
-// JVM capability table (JCA, floor JDK 25 for ML-KEM via JEP 496). XChaCha and GCM-SIV are absent
-// from JCA, and core takes no BouncyCastle dependency - BC is the password module's alone.
 package kufuli
 
-private[kufuli] type KeyRepr = Array[Byte]
-private[kufuli] def keyRepr(bytes: Array[Byte]): KeyRepr = bytes
-private[kufuli] def keyBytes(r: KeyRepr): Array[Byte] = r
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.MGF1ParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.PSSParameterSpec
+import java.security.spec.RSAKeyGenParameterSpec
+import java.security.spec.X509EncodedKeySpec
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
+import javax.security.auth.Destroyable
 
-// Bytes-backed secret custody: the carrier is boilerplate's guarded Secret. `secretAdopt` TRANSFERS
-// custody of a kufuli-internal transient (copy in, wipe the source); `secretCopy` copies a
-// caller-owned buffer and leaves its hygiene to the caller.
-private[kufuli] type SecretRepr = boilerplate.Secret
-private[kufuli] def secretAdopt(bytes: Array[Byte]): SecretRepr =
-  val s = boilerplate.Secret.fill(bytes.length) { dst =>
-    val _ = boilerplate.Slice.of(bytes).copyInto(dst)
-  }
-  boilerplate.Slice.of(bytes).wipe()
-  s
-private[kufuli] def secretCopy(bytes: Array[Byte]): SecretRepr =
-  boilerplate.Secret.fill(bytes.length) { dst =>
-    val _ = boilerplate.Slice.of(bytes).copyInto(dst)
-  }
-private[kufuli] def secretRead[B](r: SecretRepr)(f: boilerplate.Slice[boilerplate.Read] => B): B = boilerplate.Secret.use(r)(f)
+import boilerplate.Read
+import boilerplate.Slice
+import boilerplate.Write
 
-// As `secretRead`, holding the guard across the RETURNED EFFECT rather than only across the call:
-// a continuation that merely builds an effect would otherwise hand the view on to a runtime the
-// guard has already released.
-private[kufuli] def secretReadEff[E <: Throwable, B](r: SecretRepr)(
-  f: boilerplate.Slice[boilerplate.Read] => boilerplate.effect.Eff[E, B]
-): boilerplate.effect.Eff[E, B] = boilerplate.effect.useEff(r)(f)
-private[kufuli] def secretDestroy(r: SecretRepr): Unit = boilerplate.Secret.destroy(r)()
+// The JVM back end: JCA on JDK 25. A key is its JCA object, made once at import or generation, so no
+// operation parses an encoding. A KeyStore-held key (PKCS#11, Windows-MY, KeychainStore) is the same
+// handle with `getEncoded == null`: its export is refused and every operation still runs.
 
-// Generated keys are byte-backed and exportable here, so the backend door coincides with the view.
-private[kufuli] def secretGenerated(bytes: Array[Byte]): SecretRepr = secretAdopt(bytes)
-private[kufuli] def keyGenerated(bytes: Array[Byte]): KeyRepr = bytes
-private[kufuli] def secretExportable(r: SecretRepr): Boolean =
-  val _ = r
-  true
-private[kufuli] def secretMaterial[B](r: SecretRepr)(f: boilerplate.Slice[boilerplate.Read] => B): B = boilerplate.Secret.use(r)(f)
+private[kufuli] type PublicHandle = java.security.PublicKey
+private[kufuli] type PrivateHandle = java.security.PrivateKey
+private[kufuli] type SecretHandle = JcaSecret
 
-private[kufuli] trait RandomPlatform extends jca.RandomDefault
-private[kufuli] trait AeadPlatform extends jca.AeadUniversal, jca.AeadChaCha
-private[kufuli] trait MacPlatform extends jca.MacAll
-private[kufuli] trait SigningPlatform extends jca.SignersAll
-private[kufuli] trait VerifyingPlatform extends jca.VerifiersAll
-private[kufuli] trait AgreementPlatform extends jca.AgreementAll
-private[kufuli] trait KemPlatform extends jca.KemAll
-private[kufuli] trait WrapPlatform extends jca.WrapKw, jca.WrapKwp
-private[kufuli] trait KdfPlatform extends jca.KdfDefault
-private[kufuli] trait HashPlatform extends jca.HashAll
-private[kufuli] trait HashingPlatform extends jca.HashingSync
-private[kufuli] trait CipheringPlatform extends jca.CipheringUniversal, jca.CipheringChaCha
-private[kufuli] trait OaepPlatform extends jca.OaepDefault
-private[kufuli] trait EdKeysPlatform extends jca.EdKeysJca
-private[kufuli] trait XKeysPlatform extends jca.XKeysJca
-private[kufuli] trait EcKeysPlatform extends jca.EcKeysJca
-private[kufuli] trait RsaKeysPlatform extends jca.RsaKeysJca
-private[kufuli] trait KemKeysPlatform extends jca.KemKeysJca
+/** A symmetric key's one JCA object, whose `destroy` wipes its array: JDK 25's `SecretKeySpec` has
+  * no `destroy`. `getEncoded` returns a copy, as `SecretKeySpec` does, and refuses once destroyed,
+  * so no provider is handed a wiped key. A provider's own copies - its key schedule - are the
+  * provider's, freed by collection. Named "AES" because JCA's AES ciphers require that name, and
+  * ChaCha20 and HMAC take any.
+  */
+final private[kufuli] class JcaSecret(bytes: Array[Byte], algorithm: String) extends javax.crypto.SecretKey:
+  @volatile private var gone = false // scalafix:ok DisableSyntax.var; set once by destroy, read on any thread
+  def length: Int = bytes.length
+  def getAlgorithm: String = algorithm
+  def getFormat: String = "RAW"
+  def getEncoded: Array[Byte] =
+    if gone then throw IllegalStateException("key destroyed") // scalafix:ok DisableSyntax.throw; JCA's Destroyable contract
+    else bytes.clone
+  override def destroy(): Unit =
+    gone = true
+    java.util.Arrays.fill(bytes, 0.toByte)
+  override def isDestroyed: Boolean = gone
+end JcaSecret
+
+private[kufuli] object Platform:
+  def fence(o: AnyRef): Unit = java.lang.ref.Reference.reachabilityFence(o)
+  private def bestEffort(k: AnyRef): Unit = k match
+    case d: Destroyable => scala.util.Try(d.destroy()).fold(_ => (), identity)
+    case _              => ()
+  def holdPublic[A <: Algorithm](h: PublicHandle): PublicKey[A] = PublicKey.held(Held(h, Release(() => ())))
+  def holdPrivate[A <: Algorithm](h: PrivateHandle): PrivateKey[A] = PrivateKey.held(Held(h, Release(() => bestEffort(h))))
+
+  /** Adopts `bytes`, a copy kufuli made: the key wipes them at its release. */
+  def holdSecret[A <: SymmetricAlgorithm](bytes: Array[Byte]): SecretKey[A] =
+    val secret = JcaSecret(bytes, "AES")
+    SecretKey.held(Held(secret, Release(() => secret.destroy())))
+  def secretLength(h: SecretHandle): Int = h.length
+  def catalog(alg: DER.Alg): Option[Keys[?]] = alg match
+    case DER.Alg.Ed25519   => Some(jca.ed25519)
+    case DER.Alg.X25519    => Some(jca.x25519)
+    case DER.Alg.P256      => Some(jca.p256)
+    case DER.Alg.P384      => Some(jca.p384)
+    case DER.Alg.P521      => Some(jca.p521)
+    case DER.Alg.MLDSA65   => Some(jca.mldsa65)
+    case DER.Alg.MLKEM768  => Some(jca.mlkem768)
+    case DER.Alg.MLKEM1024 => Some(jca.mlkem1024)
+    case DER.Alg.RSA       => Some(jca.rsa)
+    case _                 => None
+end Platform
+
+private[kufuli] object jca:
+  private val rng = SecureRandom()
+  val random: Random = new Random:
+    private[kufuli] def fill(dst: Slice[Write]): Unit =
+      val a = new Array[Byte](dst.length)
+      rng.nextBytes(a)
+      val _ = Slice.of(a).copyInto(dst)
+
+  def hashing[D <: HashAlgorithm](name: String): Hashing[D] = new Hashing[D]:
+    private[kufuli] def digest(data: Slice[Read]): Array[Byte] =
+      val md = MessageDigest.getInstance(name).nn
+      md.update(data.unsafeArray, data.unsafeOffset, data.length)
+      md.digest().nn
+    private[kufuli] def hasher(): Hasher[D] = new Hasher[D]:
+      private val md = MessageDigest.getInstance(name).nn
+      private var closed = false // scalafix:ok DisableSyntax.var; the hasher's one owner closes it
+      private def live(): Unit = if closed then throw IllegalStateException("hasher closed") // scalafix:ok DisableSyntax.throw; use after close is a programmer error
+      def update(data: Slice[Read]): Unit =
+        live()
+        md.update(data.unsafeArray, data.unsafeOffset, data.length)
+      def digest: Digest[D] =
+        live()
+        Digest.adopt(md.clone().asInstanceOf[MessageDigest].digest().nn) // scalafix:ok DisableSyntax.asInstanceOf; MessageDigest.clone is typed Object
+      def close(): Unit = closed = true
+
+  private def hashName(h: HashSpec[?]): String = h.name.replace("-", "").nn
+  def mac[H <: HashAlgorithm](name: String): MAC[H] = new MAC[H]:
+    private[kufuli] def tag(key: SecretHandle, data: Slice[Read]): Array[Byte] =
+      val m = Mac.getInstance(name).nn
+      m.init(key)
+      m.update(data.unsafeArray, data.unsafeOffset, data.length)
+      m.doFinal().nn
+
+  def aead[A <: AeadAlgorithm](transformation: String, gcm: Boolean): AEAD[A] = new AEAD[A]:
+    private def init(mode: Int, key: SecretHandle, nonce: Slice[Read], aad: Slice[Read]): Cipher =
+      val c = Cipher.getInstance(transformation).nn
+      c.init(mode, key, if gcm then GCMParameterSpec(128, nonce.toArray) else IvParameterSpec(nonce.toArray))
+      c.updateAAD(aad.unsafeArray, aad.unsafeOffset, aad.length)
+      c
+    private[kufuli] def encrypt(key: SecretHandle, nonce: Slice[Read], aad: Slice[Read], plaintext: Slice[Read], dst: Slice[Write]): Unit =
+      val n = init(Cipher.ENCRYPT_MODE, key, nonce, aad).doFinal(plaintext.unsafeArray,
+                                                                 plaintext.unsafeOffset,
+                                                                 plaintext.length,
+                                                                 dst.unsafeArray,
+                                                                 dst.unsafeOffset
+      )
+      require(n == dst.length, "the sealed length is the plaintext's and the tag")
+    private[kufuli] def decrypt(key: SecretHandle, nonce: Slice[Read], aad: Slice[Read], ciphertext: Slice[Read]): Option[Array[Byte]] =
+      try Some(init(Cipher.DECRYPT_MODE, key, nonce, aad).doFinal(ciphertext.unsafeArray, ciphertext.unsafeOffset, ciphertext.length).nn)
+      catch case _: javax.crypto.AEADBadTagException => None
+
+  // SEC 1 3.2.2.1's public-key validation for a prime curve: coordinates in [0, p) and y^2 = x^3 + ax + b
+  // (mod p). JDK 25's KeyFactory takes any coordinates at the SPKI door and checks them only at
+  // verification and agreement, where aws-lc and Node refuse a point off its curve at import. Public
+  // values only.
+  private def onCurve(k: java.security.PublicKey): Boolean = k match
+    case ec: java.security.interfaces.ECPublicKey =>
+      val curve = ec.getParams.nn.getCurve.nn
+      val w = ec.getW.nn
+      (curve.getField.nn, w.equals(java.security.spec.ECPoint.POINT_INFINITY)) match
+        case (f: java.security.spec.ECFieldFp, false) =>
+          val p = f.getP.nn
+          val (x, y) = (w.getAffineX.nn, w.getAffineY.nn)
+          val inRange = x.signum >= 0 && y.signum >= 0 && x.compareTo(p) < 0 && y.compareTo(p) < 0
+          val rhs = x.pow(3).nn.add(curve.getA.nn.multiply(x)).nn.add(curve.getB)
+          inRange && y.multiply(y).nn.subtract(rhs).nn.mod(p).nn.signum == 0
+        case _ => false
+    case _ => true
+
+  // SEC 1 2.3.4: a compressed point (02 or 03, then x) is expanded before KeyFactory, which reads only
+  // the uncompressed form, where Node and aws-lc read both. p is 3 mod 4 on P-256, P-384 and P-521, so
+  // the root of x^3 + ax + b is one exponentiation; an x with no root is off the curve. Public values.
+  private def expanded(der: DER.Alg, spki: Slice[Read]): Option[Either[Refused.type, PublicHandle]] =
+    val curve = der match
+      case DER.Alg.P256 => Some("secp256r1")
+      case DER.Alg.P384 => Some("secp384r1")
+      case DER.Alg.P521 => Some("secp521r1")
+      case _            => None
+    curve.flatMap { name =>
+      DER.spkiBits(spki).toOption.map(_.toArray).filter(b => b.nonEmpty && (b(0) == 2 || b(0) == 3)).map { point =>
+        val ap = java.security.AlgorithmParameters.getInstance("EC").nn
+        ap.init(java.security.spec.ECGenParameterSpec(name))
+        val params = ap.getParameterSpec(classOf[java.security.spec.ECParameterSpec]).nn
+        params.getCurve.nn.getField.nn match
+          case f: java.security.spec.ECFieldFp if point.length == 1 + (f.getFieldSize + 7) / 8 =>
+            val p = f.getP.nn
+            val x = java.math.BigInteger(1, point.drop(1))
+            val rhs = x.pow(3).nn.add(params.getCurve.nn.getA.nn.multiply(x)).nn.add(params.getCurve.nn.getB).nn.mod(p).nn
+            val root = rhs.modPow(p.add(java.math.BigInteger.ONE).nn.shiftRight(2), p).nn
+            if x.compareTo(p) >= 0 || root.multiply(root).nn.mod(p).nn.compareTo(rhs) != 0 then Left(Refused)
+            else
+              val y = if root.testBit(0) == (point(0) == 3) then root else p.subtract(root).nn
+              scala.util
+                .Try(
+                  KeyFactory
+                    .getInstance("EC")
+                    .nn
+                    .generatePublic(java.security.spec.ECPublicKeySpec(java.security.spec.ECPoint(x, y), params))
+                    .nn
+                )
+                .toEither
+                .left
+                .map(_ => Refused)
+            end if
+          case _ => Left(Refused)
+        end match
+      }
+    }
+  end expanded
+
+  class Family[A <: Algorithm](keyAlgorithm: String, generator: (KeyPairGenerator, Int) => Unit, val der: DER.Alg) extends Keys[A]:
+    private def factory = KeyFactory.getInstance(keyAlgorithm).nn
+    private[kufuli] def generate(bits: Int): (PublicHandle, PrivateHandle) =
+      val g = KeyPairGenerator.getInstance(keyAlgorithm).nn
+      generator(g, bits)
+      val kp = g.generateKeyPair().nn
+      (kp.getPublic.nn, kp.getPrivate.nn)
+    private[kufuli] def publicOf(spki: Slice[Read]): Either[Refused.type, PublicHandle] =
+      expanded(der, spki)
+        .getOrElse(scala.util.Try(factory.generatePublic(X509EncodedKeySpec(spki.toArray)).nn).toEither.left.map(_ => Refused))
+        .filterOrElse(onCurve, Refused)
+    private[kufuli] def privateOf(pkcs8: Slice[Read]): Either[Refused.type, PrivateHandle] =
+      val copy = pkcs8.toArray
+      try scala.util.Try(factory.generatePrivate(PKCS8EncodedKeySpec(copy)).nn).toEither.left.map(_ => Refused)
+      finally Slice.of(copy).wipe()
+    private[kufuli] def spki(key: PublicHandle): Array[Byte] = key.getEncoded.nn
+    private[kufuli] def pkcs8(key: PrivateHandle): Option[Array[Byte]] = Option(key.getEncoded)
+  end Family
+  final class RawFamily[A <: Algorithm](family: Family[A]) extends RawKeys[A]:
+    private[kufuli] def publicRaw(raw: Slice[Read]): Either[Refused.type, PublicHandle] =
+      family.publicOf(Slice.of(DER.spkiOf(family.der, raw.toArray)))
+    private[kufuli] def raw(key: PublicHandle): Array[Byte] = demand(DER.spkiBits(Slice.of(key.getEncoded.nn))).toArray
+
+  private def none(g: KeyPairGenerator, bits: Int): Unit =
+    val _ = (g, bits)
+  private def curve(name: String)(g: KeyPairGenerator, bits: Int): Unit =
+    val _ = bits
+    g.initialize(ECGenParameterSpec(name))
+  val ed25519: Family[Ed25519] = Family("Ed25519", none, DER.Alg.Ed25519)
+  val x25519: Family[X25519] = Family("X25519", none, DER.Alg.X25519)
+  val p256: Family[P256] = Family("EC", curve("secp256r1"), DER.Alg.P256)
+  val p384: Family[P384] = Family("EC", curve("secp384r1"), DER.Alg.P384)
+  val p521: Family[P521] = Family("EC", curve("secp521r1"), DER.Alg.P521)
+  val mldsa65: Family[MLDSA65] = Family("ML-DSA-65", none, DER.Alg.MLDSA65)
+  val mlkem768: Family[MLKEM768] = Family("ML-KEM-768", none, DER.Alg.MLKEM768)
+  val mlkem1024: Family[MLKEM1024] = Family("ML-KEM-1024", none, DER.Alg.MLKEM1024)
+  val rsa: Family[RSA] = Family("RSA", (g, bits) => g.initialize(RSAKeyGenParameterSpec(bits, RSAKeyGenParameterSpec.F4)), DER.Alg.RSA)
+
+  def signing[A <: SignatureAlgorithm](configure: Scheme[A] => java.security.Signature, fieldLength: Int): Signing[A] = new Signing[A]:
+    private[kufuli] def sign(key: PrivateHandle, data: Slice[Read], scheme: Scheme[A]): Array[Byte] =
+      val s = configure(scheme)
+      s.initSign(key)
+      s.update(data.unsafeArray, data.unsafeOffset, data.length)
+      val out = s.sign().nn
+      if fieldLength > 0 then demand(DER.ecdsaDerToRaw(Slice.of(out), fieldLength)) else out
+    private[kufuli] def verify(key: PublicHandle, data: Slice[Read], signature: Slice[Read], scheme: Scheme[A]): Boolean =
+      val s = configure(scheme)
+      s.initVerify(key)
+      s.update(data.unsafeArray, data.unsafeOffset, data.length)
+      val sig = if fieldLength > 0 then DER.ecdsaRawToDer(signature.toArray) else signature.toArray
+      scala.util.Try(s.verify(sig)).getOrElse(false)
+  private def named(n: String): java.security.Signature = java.security.Signature.getInstance(n).nn
+  def ecdsa[C <: Curve](fieldLength: Int): Signing[C] =
+    signing(
+      {
+        case Scheme.ECDSA(h) => named(s"${hashName(h)}withECDSA")
+        case _               => named("NONE")
+      },
+      fieldLength
+    )
+  val rsaSigning: Signing[RSA] = signing[RSA](
+    {
+      case Scheme.RSAPKCS1(h) => named(s"${hashName(h)}withRSA")
+      case Scheme.RSAPSS(h)   =>
+        val s = named("RSASSA-PSS")
+        s.setParameter(PSSParameterSpec(h.name, "MGF1", MGF1ParameterSpec(h.name), h.length, 1))
+        s
+      case _ => throw IllegalArgumentException("not an RSA scheme") // scalafix:ok DisableSyntax.throw; unreachable: Scheme[RSA]'s arms are matched above
+    },
+    0
+  )
+
+  def agreement[A <: AgreementAlgorithm](name: String): Agreement[A] = new Agreement[A]:
+    private[kufuli] def agree(key: PrivateHandle, peer: PublicHandle): Array[Byte] =
+      val ka = KeyAgreement.getInstance(name).nn
+      ka.init(key)
+      val _ = ka.doPhase(peer, true)
+      ka.generateSecret().nn
+
+  def kem[K <: KemAlgorithm]: KEM[K] = new KEM[K]:
+    private[kufuli] def encapsulate(key: PublicHandle): (Array[Byte], Array[Byte]) =
+      val e = javax.crypto.KEM.getInstance("ML-KEM").nn.newEncapsulator(key).nn.encapsulate().nn
+      (e.key().nn.getEncoded.nn, e.encapsulation().nn)
+    private[kufuli] def decapsulate(key: PrivateHandle, ciphertext: Slice[Read]): Array[Byte] =
+      javax.crypto.KEM.getInstance("ML-KEM").nn.newDecapsulator(key).nn.decapsulate(ciphertext.toArray).nn.getEncoded.nn
+
+  // HKDF and PBKDF2 as RFC 5869 and RFC 8018 compose them over HMAC: the JDK's PBKDF2 takes a char[]
+  // password, which a byte password (SCRAM's normalised UTF-8, a counterparty's bytes) does not fit.
+  val kdf: KDF = new KDF:
+    private def hmac(hash: HashSpec[?]) = s"Hmac${hashName(hash)}"
+    // `key` is a copy kufuli made; the JcaSecret adopts it and wipes it once the Mac holds its own.
+    private def keyed(hash: HashSpec[?], key: Array[Byte]): Mac =
+      val m = Mac.getInstance(hmac(hash)).nn
+      val k = JcaSecret(if key.isEmpty then new Array[Byte](hash.length) else key, hmac(hash))
+      try m.init(k)
+      finally k.destroy()
+      m
+    private[kufuli] def extract(hash: HashSpec[? <: SHA2], salt: Slice[Read], ikm: Slice[Read]): Array[Byte] =
+      keyed(hash, salt.toArray).doFinal(ikm.toArray).nn
+    // The two loops below run once per output block and once per iteration: PBKDF2's iteration count is
+    // its cost, so the work stays in one Mac with no allocation per iteration.
+    private[kufuli] def expand(hash: HashSpec[? <: SHA2], prk: Slice[Read], info: Slice[Read], length: Int): Array[Byte] =
+      val m = keyed(hash, prk.toArray)
+      val out = new Array[Byte](length)
+      var t = Array.emptyByteArray // scalafix:ok
+      var i = 0 // scalafix:ok
+      while i * hash.length < length do // scalafix:ok
+        m.update(t)
+        m.update(info.toArray)
+        m.update((i + 1).toByte)
+        t = m.doFinal().nn
+        System.arraycopy(t, 0, out, i * hash.length, math.min(hash.length, length - i * hash.length))
+        i += 1
+      out
+    end expand
+    private[kufuli] def pbkdf2(
+      hash: HashSpec[? <: SHA2 | SHA1],
+      password: Slice[Read],
+      salt: Slice[Read],
+      iterations: Int,
+      length: Int): Array[Byte] =
+      val m = keyed(hash, password.toArray)
+      val out = new Array[Byte](length)
+      var block = 1 // scalafix:ok
+      while (block - 1) * hash.length < length do // scalafix:ok
+        m.update(salt.toArray)
+        m.update(Array[Byte]((block >>> 24).toByte, (block >>> 16).toByte, (block >>> 8).toByte, block.toByte))
+        var u = m.doFinal().nn // scalafix:ok
+        val t = u.clone
+        var i = 1 // scalafix:ok
+        while i < iterations do // scalafix:ok
+          u = m.doFinal(u)
+          var j = 0 // scalafix:ok
+          while j < t.length do // scalafix:ok
+            t(j) = (t(j) ^ u(j)).toByte
+            j += 1
+          i += 1
+        System.arraycopy(t, 0, out, (block - 1) * hash.length, math.min(hash.length, length - (block - 1) * hash.length))
+        block += 1
+      end while // scalafix:ok DisableSyntax.while
+      out
+    end pbkdf2
+  end kdf
+
+  def wrap[W <: WrapAlgorithm](transformation: String): Wrap[W] = new Wrap[W]:
+    private def cipher(mode: Int, kek: SecretHandle): Cipher =
+      val c = Cipher.getInstance(transformation).nn
+      c.init(mode, kek)
+      c
+    private[kufuli] def wrapKey(kek: SecretHandle, target: SecretHandle): Array[Byte] = cipher(Cipher.WRAP_MODE, kek).wrap(target).nn
+    private[kufuli] def wrap(kek: SecretHandle, target: Slice[Read]): Array[Byte] =
+      cipher(Cipher.ENCRYPT_MODE, kek).doFinal(target.toArray).nn
+    private[kufuli] def unwrap(kek: SecretHandle, wrapped: Slice[Read]): Option[Array[Byte]] =
+      scala.util.Try(cipher(Cipher.DECRYPT_MODE, kek).doFinal(wrapped.toArray).nn).toOption
+
+  private def mgf(h: HashSpec[?]) = MGF1ParameterSpec(h.name)
+  val rsaCrypt: RSACrypt = new RSACrypt:
+    private def cipher(mode: Int, key: java.security.Key, scheme: RSAEncryption): Cipher =
+      val params = scheme match
+        case OAEP(h) => OAEPParameterSpec(h.name, "MGF1", mgf(h), PSource.PSpecified.DEFAULT)
+      val c = Cipher.getInstance("RSA/ECB/OAEPPadding").nn
+      c.init(mode, key, params)
+      c
+    private[kufuli] def encrypt(key: PublicHandle, plaintext: Slice[Read], scheme: RSAEncryption): Array[Byte] =
+      cipher(Cipher.ENCRYPT_MODE, key, scheme).doFinal(plaintext.toArray).nn
+    private[kufuli] def decrypt(key: PrivateHandle, ciphertext: Slice[Read], scheme: RSAEncryption): Option[Array[Byte]] =
+      scala.util.Try(cipher(Cipher.DECRYPT_MODE, key, scheme).doFinal(ciphertext.toArray).nn).toOption
+end jca
+
+// ---- the JVM capability table -----------------------------------------------------------------
+private[kufuli] trait RandomPlatform:
+  given random: Random = jca.random
+private[kufuli] trait HashingPlatform:
+  given sha1: Hashing[SHA1] = jca.hashing("SHA-1")
+  given sha256: Hashing[SHA256] = jca.hashing("SHA-256")
+  given sha384: Hashing[SHA384] = jca.hashing("SHA-384")
+  given sha512: Hashing[SHA512] = jca.hashing("SHA-512")
+  given sha3_256: Hashing[SHA3_256] = jca.hashing("SHA3-256")
+private[kufuli] trait MacPlatform:
+  given hmacSha1: MAC[SHA1] = jca.mac("HmacSHA1")
+  given hmacSha256: MAC[SHA256] = jca.mac("HmacSHA256")
+  given hmacSha384: MAC[SHA384] = jca.mac("HmacSHA384")
+  given hmacSha512: MAC[SHA512] = jca.mac("HmacSHA512")
+private[kufuli] trait AeadPlatform:
+  given aes128gcm: AEAD[AES128GCM] = jca.aead("AES/GCM/NoPadding", gcm = true)
+  given aes256gcm: AEAD[AES256GCM] = jca.aead("AES/GCM/NoPadding", gcm = true)
+  given chacha: AEAD[ChaCha20Poly1305] = jca.aead("ChaCha20-Poly1305", gcm = false)
+private[kufuli] trait KeysPlatform:
+  given ed25519: Keys[Ed25519] = jca.ed25519
+  given x25519: Keys[X25519] = jca.x25519
+  given p256: Keys[P256] = jca.p256
+  given p384: Keys[P384] = jca.p384
+  given p521: Keys[P521] = jca.p521
+  given mldsa65: Keys[MLDSA65] = jca.mldsa65
+  given mlkem768: Keys[MLKEM768] = jca.mlkem768
+  given mlkem1024: Keys[MLKEM1024] = jca.mlkem1024
+  given rsa: Keys[RSA] = jca.rsa
+private[kufuli] trait RawKeysPlatform:
+  given ed25519Raw: RawKeys[Ed25519] = jca.RawFamily(jca.ed25519)
+  given x25519Raw: RawKeys[X25519] = jca.RawFamily(jca.x25519)
+  given mldsa65Raw: RawKeys[MLDSA65] = jca.RawFamily(jca.mldsa65)
+  given mlkem768Raw: RawKeys[MLKEM768] = jca.RawFamily(jca.mlkem768)
+  given mlkem1024Raw: RawKeys[MLKEM1024] = jca.RawFamily(jca.mlkem1024)
+// The JDK's API derives no public key from a private one.
+private[kufuli] trait DerivesPublicPlatform
+private[kufuli] trait SigningPlatform:
+  given ed25519Signing: Signing[Ed25519] = jca.signing(_ => java.security.Signature.getInstance("Ed25519").nn, 0)
+  given p256Signing: Signing[P256] = jca.ecdsa(32)
+  given p384Signing: Signing[P384] = jca.ecdsa(48)
+  given p521Signing: Signing[P521] = jca.ecdsa(66)
+  given mldsa65Signing: Signing[MLDSA65] = jca.signing(_ => java.security.Signature.getInstance("ML-DSA-65").nn, 0)
+  given rsaSigning: Signing[RSA] = jca.rsaSigning
+private[kufuli] trait AgreementPlatform:
+  given x25519Agreement: Agreement[X25519] = jca.agreement("X25519")
+  given p256Agreement: Agreement[P256] = jca.agreement("ECDH")
+  given p384Agreement: Agreement[P384] = jca.agreement("ECDH")
+  given p521Agreement: Agreement[P521] = jca.agreement("ECDH")
+private[kufuli] trait KemPlatform:
+  given mlkem768Kem: KEM[MLKEM768] = jca.kem
+  given mlkem1024Kem: KEM[MLKEM1024] = jca.kem
+private[kufuli] trait KdfPlatform:
+  given kdf: KDF = jca.kdf
+private[kufuli] trait WrapPlatform:
+  given aes256kwp: Wrap[AES256KWP] = jca.wrap("AES/KWP/NoPadding")
+  given aes128kwp: Wrap[AES128KWP] = jca.wrap("AES/KWP/NoPadding")
+  given aes256kw: Wrap[AES256KW] = jca.wrap("AES/KW/NoPadding")
+  given aes128kw: Wrap[AES128KW] = jca.wrap("AES/KW/NoPadding")
+private[kufuli] trait RSACryptPlatform:
+  given rsaCrypt: RSACrypt = jca.rsaCrypt

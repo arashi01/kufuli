@@ -28,40 +28,25 @@ import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.TypedError
 import boilerplate.ValueCodec
+import boilerplate.codec
 import boilerplate.effect.Eff
-import boilerplate.effect.UEff
 
 import kufuli.*
 
-sealed abstract class X509Error(message: String, cause: Option[Throwable]) extends TypedError(message, cause):
-  def this(message: String) = this(message, None)
+sealed abstract class X509Error(message: String) extends TypedError(message, None)
 
-// Payload-free cases are a class plus a co-named object, and type positions name the CLASS: a union
-// of singleton types does not survive the TypeTest reification `either`/`catchAll` rely on
-// (re-tested at each toolchain adoption, last at Scala 3.9.0-RC5: still broken; drop the
-// class+object shape for plain case objects when the erasure defect is fixed).
 sealed abstract class PathInvalid(message: String) extends X509Error(message)
 object PathInvalid:
-  sealed abstract class MalformedChain private[x509] () extends PathInvalid("unparseable certificate in chain")
-  case object MalformedChain extends MalformedChain
-  sealed abstract class Expired private[x509] () extends PathInvalid("certificate outside validity window")
-  case object Expired extends Expired
-  sealed abstract class UntrustedAnchor private[x509] () extends PathInvalid("chain does not terminate at a trust anchor")
-  case object UntrustedAnchor extends UntrustedAnchor
-  sealed abstract class BadSignature private[x509] () extends PathInvalid("chain signature verification failed")
-  case object BadSignature extends BadSignature
-  sealed abstract class NameMismatch private[x509] () extends PathInvalid("hostname does not match SAN")
-  case object NameMismatch extends NameMismatch
-  sealed abstract class ConstraintViolated private[x509] () extends PathInvalid("certificate constraints violated")
-  case object ConstraintViolated extends ConstraintViolated
-  sealed abstract class NameConstraintViolated private[x509] () extends PathInvalid("certificate name outside the issuers' name constraints")
-  case object NameConstraintViolated extends NameConstraintViolated
-  sealed abstract class LimitExceeded private[x509] () extends PathInvalid("certificate path exceeds a validation resource bound")
-  case object LimitExceeded extends LimitExceeded
-  sealed abstract class UnsupportedAlgorithm private[x509] () extends PathInvalid("signature algorithm not supported")
-  case object UnsupportedAlgorithm extends UnsupportedAlgorithm
-  sealed abstract class ResponseMismatch private[x509] () extends PathInvalid("status response does not match the certificate")
-  case object ResponseMismatch extends ResponseMismatch
+  case object MalformedChain extends PathInvalid("unparseable certificate in chain")
+  case object Expired extends PathInvalid("certificate outside validity window")
+  case object UntrustedAnchor extends PathInvalid("chain does not terminate at a trust anchor")
+  case object BadSignature extends PathInvalid("chain signature verification failed")
+  case object NameMismatch extends PathInvalid("hostname does not match SAN")
+  case object ConstraintViolated extends PathInvalid("certificate constraints violated")
+  case object NameConstraintViolated extends PathInvalid("certificate name outside the issuers' name constraints")
+  case object LimitExceeded extends PathInvalid("certificate path exceeds a validation resource bound")
+  case object UnsupportedAlgorithm extends PathInvalid("signature algorithm not supported")
+  case object ResponseMismatch extends PathInvalid("status response does not match the certificate")
 end PathInvalid
 
 // Every GeneralName a certificate presents. The four forms RFC 5280 defines no matching rule for
@@ -119,9 +104,9 @@ private[x509] object Parsed:
 // The scheme named in a certificate's own signatureAlgorithm - what its ISSUER's key verifies with.
 private[x509] enum SigScheme derives CanEqual:
   case Ed
-  case Ec(hash: Sha2)
-  case RsaPkcs1(hash: Sha2)
-  case RsaPss(hash: Sha2)
+  case Ec(hash: HashSpec[? <: SHA2])
+  case RsaPkcs1(hash: HashSpec[? <: SHA2])
+  case RsaPss(hash: HashSpec[? <: SHA2])
 
 private[x509] object X509:
   // Signature-algorithm OIDs (content bytes).
@@ -156,40 +141,40 @@ private[x509] object X509:
   private def eq(a: Slice[Read], b: Array[Byte]): Boolean = a.contentEquals(Slice.of(b))
 
   // The whole AlgorithmIdentifier, because RSASSA-PSS carries its digest in the parameters.
-  private[x509] def sigScheme(s: Slice[Read], algId: DER.Tlv): Option[SigScheme] =
+  private[x509] def sigScheme(s: Slice[Read], algId: Tlv): Option[SigScheme] =
     read(s, algId.contentOff, 0x06, algId.next).toOption.flatMap { t =>
       val oid = s.slice(t.contentOff, t.next)
       if eq(oid, ed25519) then Some(SigScheme.Ed)
-      else if eq(oid, ecdsaSha256) then Some(SigScheme.Ec(Sha256))
-      else if eq(oid, ecdsaSha384) then Some(SigScheme.Ec(Sha384))
-      else if eq(oid, ecdsaSha512) then Some(SigScheme.Ec(Sha512))
-      else if eq(oid, rsaSha256) then Some(SigScheme.RsaPkcs1(Sha256))
-      else if eq(oid, rsaSha384) then Some(SigScheme.RsaPkcs1(Sha384))
-      else if eq(oid, rsaSha512) then Some(SigScheme.RsaPkcs1(Sha512))
+      else if eq(oid, ecdsaSha256) then Some(SigScheme.Ec(SHA256))
+      else if eq(oid, ecdsaSha384) then Some(SigScheme.Ec(SHA384))
+      else if eq(oid, ecdsaSha512) then Some(SigScheme.Ec(SHA512))
+      else if eq(oid, rsaSha256) then Some(SigScheme.RsaPkcs1(SHA256))
+      else if eq(oid, rsaSha384) then Some(SigScheme.RsaPkcs1(SHA384))
+      else if eq(oid, rsaSha512) then Some(SigScheme.RsaPkcs1(SHA512))
       else if eq(oid, rsaPss) then pssHash(s, t.next, algId.next).map(SigScheme.RsaPss(_))
       else None
     }
 
-  private def hashOid(s: Slice[Read], algId: DER.Tlv): Option[Sha2] =
-    read(s, algId.contentOff, 0x06, algId.next).toOption.flatMap[Sha2] { t =>
+  private def hashOid(s: Slice[Read], algId: Tlv): Option[HashSpec[? <: SHA2]] =
+    read(s, algId.contentOff, 0x06, algId.next).toOption.flatMap[HashSpec[? <: SHA2]] { t =>
       val oid = s.slice(t.contentOff, t.next)
-      if eq(oid, sha256Oid) then Some(Sha256)
-      else if eq(oid, sha384Oid) then Some(Sha384)
-      else if eq(oid, sha512Oid) then Some(Sha512)
+      if eq(oid, sha256Oid) then Some(SHA256)
+      else if eq(oid, sha384Oid) then Some(SHA384)
+      else if eq(oid, sha512Oid) then Some(SHA512)
       else None
     }
 
-  private def hashLength(hash: Sha2): Int =
+  private def hashLength(hash: HashSpec[? <: SHA2]): Int =
     hash match
-      case _: Sha256.type => 32
-      case _: Sha384.type => 48
-      case _: Sha512.type => 64
+      case _: SHA256.type => 32
+      case _: SHA384.type => 48
+      case _: SHA512.type => 64
 
   // RSASSA-PSS-params ::= SEQUENCE { hashAlgorithm [0], maskGenAlgorithm [1], saltLength [2],
   // trailerField [3] }, each with a DEFAULT naming SHA-1. kufuli verifies only the three profiles
   // where MGF1 uses the same SHA-2 digest and the salt is that digest's length; every other
   // parameter set - the SHA-1 defaults included - has no scheme here and fails closed.
-  private def pssHash(s: Slice[Read], off: Int, limit: Int): Option[Sha2] =
+  private def pssHash(s: Slice[Read], off: Int, limit: Int): Option[HashSpec[? <: SHA2]] =
     for
       params <- read(s, off, 0x30, limit).toOption
       _ <- Option.when(params.next == limit)(())
@@ -276,16 +261,16 @@ private[x509] object X509:
       go(1, 0L)
       sb.toString
 
-  private def read(der: Slice[Read], off: Int, tag: Int): Either[PathInvalid, DER.Tlv] =
-    DER.read(der, off, tag).left.map(_ => PathInvalid.MalformedChain)
+  private def read(der: Slice[Read], off: Int, tag: Int): Either[PathInvalid, Tlv] =
+    Tlv.read(der, off, tag).left.map(_ => PathInvalid.MalformedChain)
 
   // The core reader bounds a TLV by the whole buffer, not by the structure that contains it, so a
   // child claiming a length past its parent would otherwise read a sibling's bytes as its own.
-  private def read(der: Slice[Read], off: Int, tag: Int, limit: Int): Either[PathInvalid, DER.Tlv] =
+  private def read(der: Slice[Read], off: Int, tag: Int, limit: Int): Either[PathInvalid, Tlv] =
     read(der, off, tag).filterOrElse(_.next <= limit, PathInvalid.MalformedChain)
 
   // One TLV occupying the whole slice, for extension values, which carry exactly one encoding.
-  private def only(der: Slice[Read], tag: Int): Either[PathInvalid, DER.Tlv] =
+  private def only(der: Slice[Read], tag: Int): Either[PathInvalid, Tlv] =
     read(der, 0, tag).filterOrElse(_.next == der.length, PathInvalid.MalformedChain)
 
   private def wellFormed(ok: Boolean): Either[PathInvalid, Unit] =
@@ -345,13 +330,13 @@ private[x509] object X509:
     notBefore: Long,
     notAfter: Long,
     spki: Array[Byte],
-    exts: Option[DER.Tlv]
+    exts: Option[Tlv]
   )
 
   // Version is [0] EXPLICIT and absent for v1. RFC 5280 section 4.1.2.1 admits 0, 1 and 2, but DER
   // omits a DEFAULT value, so a present [0] encoding v1 is an alternative encoding of the same
   // certificate.
-  private def afterVersion(s: Slice[Read], tbs: DER.Tlv): Either[PathInvalid, (next: Int, version: Option[Int])] =
+  private def afterVersion(s: Slice[Read], tbs: Tlv): Either[PathInvalid, (next: Int, version: Option[Int])] =
     if tbs.contentOff < tbs.next && (s(tbs.contentOff) & 0xff) == 0xa0 then
       for
         wrapper <- read(s, tbs.contentOff, 0xa0, tbs.next)
@@ -362,7 +347,7 @@ private[x509] object X509:
       yield (next = wrapper.next, version = Some(n))
     else Right((next = tbs.contentOff, version = None))
 
-  private def tbsFields(s: Slice[Read], tbs: DER.Tlv): Either[PathInvalid, TbsFields] =
+  private def tbsFields(s: Slice[Read], tbs: Tlv): Either[PathInvalid, TbsFields] =
     for
       start <- afterVersion(s, tbs)
       serial <- read(s, start.next, 0x02, tbs.next)
@@ -388,7 +373,7 @@ private[x509] object X509:
     end for
   end tbsFields
 
-  private def parseValidity(s: Slice[Read], validity: DER.Tlv): Either[PathInvalid, (notBefore: Long, notAfter: Long)] =
+  private def parseValidity(s: Slice[Read], validity: Tlv): Either[PathInvalid, (notBefore: Long, notAfter: Long)] =
     def time(off: Int): Either[PathInvalid, (epoch: Long, next: Int)] =
       if off >= validity.next then Left(PathInvalid.MalformedChain)
       else
@@ -410,7 +395,7 @@ private[x509] object X509:
   // optional. `None` is a certificate that carries no extensions; an unreadable TLV is a rejection,
   // because reading past it drops every extension the certificate does carry - a leaf's EKU and SAN
   // included.
-  @tailrec private def scanExtensions(s: Slice[Read], start: Int, end: Int): Either[PathInvalid, Option[DER.Tlv]] =
+  @tailrec private def scanExtensions(s: Slice[Read], start: Int, end: Int): Either[PathInvalid, Option[Tlv]] =
     if start >= end then Right(None)
     else
       val tag = s(start) & 0xff
@@ -439,7 +424,7 @@ private[x509] object X509:
   // Extension ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }.
   // Every failure is a rejection: a partial parse leaves an empty EKU list or an absent path-length
   // constraint, both of which read as "unrestricted".
-  private def extensions(s: Slice[Read], exts: Option[DER.Tlv]): Either[PathInvalid, Extensions] =
+  private def extensions(s: Slice[Read], exts: Option[Tlv]): Either[PathInvalid, Extensions] =
     val empty =
       Extensions(san = None, isCa = None, maxPathLen = None, ekus = Nil, keyCertSign = None, constraints = None, unhandledCritical = false)
     exts match
@@ -493,7 +478,7 @@ private[x509] object X509:
 
   // IA5String is 7-bit: decoding a high byte as US-ASCII substitutes a replacement character, which
   // folds two distinct names onto one string.
-  private def ia5(s: Slice[Read], t: DER.Tlv): Option[String] =
+  private def ia5(s: Slice[Read], t: Tlv): Option[String] =
     val raw = s.slice(t.contentOff, t.next).toArray
     if raw.forall(_ >= 0) then Some(new String(raw, "US-ASCII")) else None
 
@@ -527,7 +512,7 @@ private[x509] object X509:
     end for
   end parseSan
 
-  private def sanEntry(s: Slice[Read], tag: Int, t: DER.Tlv, acc: San): Either[PathInvalid, San] =
+  private def sanEntry(s: Slice[Read], tag: Int, t: Tlv, acc: San): Either[PathInvalid, San] =
     // RFC 5280 section 4.2.1.6 gives no meaning to a zero-length GeneralName; reading one as a name
     // that matches nothing, or everything, is the choice Go's CVE-2026-27138 made.
     if t.contentLen == 0 then Left(PathInvalid.MalformedChain)
@@ -591,7 +576,7 @@ private[x509] object X509:
         case Left(e)  => Left(e)
         case Right(t) => subtrees(s, t.next, limit, count + 1, t.acc)
 
-  private def subtreeBase(s: Slice[Read], tag: Int, t: DER.Tlv, acc: Subtrees): Either[PathInvalid, Subtrees] =
+  private def subtreeBase(s: Slice[Read], tag: Int, t: Tlv, acc: Subtrees): Either[PathInvalid, Subtrees] =
     tag match
       case 0x82 => ia5(s, t).filter(Names.validDnsBase).toRight(PathInvalid.MalformedChain).map(b => acc.copy(dns = b :: acc.dns))
       case 0x87 => ipSubtree(s, t).map(sub => acc.copy(ips = sub :: acc.ips))
@@ -609,7 +594,7 @@ private[x509] object X509:
     at < 0 || base.indexOf('@', at + 1) < 0
 
   // The address and its mask, as one value of twice the family's width.
-  private def ipSubtree(s: Slice[Read], t: DER.Tlv): Either[PathInvalid, IpSubtree] =
+  private def ipSubtree(s: Slice[Read], t: Tlv): Either[PathInvalid, IpSubtree] =
     val raw = s.slice(t.contentOff, t.next)
     if raw.length != 8 && raw.length != 32 then Left(PathInvalid.MalformedChain)
     else
@@ -669,7 +654,7 @@ private[x509] object X509:
   end parseBasicConstraints
 
   // A small non-negative DER INTEGER (pathLenConstraint is 0..a handful); reject negative/oversize.
-  private def smallInteger(s: Slice[Read], t: DER.Tlv): Option[Int] =
+  private def smallInteger(s: Slice[Read], t: Tlv): Option[Int] =
     val raw = s.slice(t.contentOff, t.next).toArray
     // A padding octet a minimal encoding would not carry is a second encoding of the same value,
     // which is how two readers of one certificate are made to disagree about a version or a length.
@@ -712,8 +697,8 @@ private[x509] object X509:
   // exactly that for a point off its curve - so the import has to happen before the key is handed
   // out, `agree` having no channel to carry a refusal at all. Every arm returned here is the import's
   // own verdict, so this accessor and the core door cannot name one encoding differently.
-  def verifyingKey(spki: Array[Byte]): Eff[InvalidKey, ImportedPublicKey] =
-    PublicKey.parse(SPKI(Slice.of(spki)))
+  def verifyingKey(spki: Array[Byte]): Either[InvalidKey, ImportedPublicKey] =
+    ImportedPublicKey.parse(ImportedPublicKey)(SPKI(Slice.of(spki)))
 
   // BadSignature is reserved for a verification that ran and failed, which is the only outcome an
   // auditor can read as a forgery signal; a key that will not import means none ran. The match is
@@ -738,41 +723,22 @@ object Certificate:
     * the encapsulation boundaries - the dump `openssl x509 -text` writes ahead of the block (RFC
     * 7468 section 5.2).
     */
-  def parse(der: Array[Byte]): Either[Malformed, Certificate] =
-    X509.parse(IArray.from(der)).left.map(_ => Malformed)
+  def parse(der: Array[Byte]): Either[codec.Malformed, Certificate] =
+    X509.parse(IArray.from(der)).left.map(e => codec.Malformed(e.getMessage))
 
-  def parse(pem: String): Either[Malformed, Certificate] =
-    kufuli.PEM
-      .decode(encapsulated(pem))
-      .flatMap {
-        case kufuli.PEM.Block.Certificate(der) => parse(Array.from(der.iterator))
-        case _                                 => Left(Malformed)
-      }
+  def parse(pem: String): Either[codec.Malformed, Certificate] =
+    Pem.certificates(pem).flatMap(_.headOption.toRight(codec.Malformed("no CERTIFICATE block")).flatMap(parse))
 
   /** Parses every CERTIFICATE block of a bundle in file order - a `fullchain.pem` is leaf first.
     * Named for its RESULT shape, which no parameter type carries.
     */
-  def chain(pem: String): Either[Malformed, List[Certificate]] =
-    kufuli.PEM.decodeAll(encapsulated(pem)).flatMap { blocks =>
-      val ders = blocks.collect { case kufuli.PEM.Block.Certificate(der) => der }
-      if ders.isEmpty then Left(Malformed)
+  def chain(pem: String): Either[codec.Malformed, List[Certificate]] =
+    Pem.certificates(pem).flatMap { ders =>
+      if ders.isEmpty then Left(codec.Malformed("no CERTIFICATE block"))
       else
-        val parsed = ders.map(b => parse(Array.from(b.iterator)))
-        if parsed.forall(_.isRight) then Right(parsed.collect { case Right(c) => c }) else Left(Malformed)
+        val parsed = ders.map(parse)
+        parsed.collectFirst { case Left(e) => e }.toLeft(parsed.collect { case Right(c) => c })
     }
-
-  // RFC 7468 section 5.2 permits explanatory text around the encapsulation boundaries, which the
-  // shared PEM reader treats as a framing error, so it is dropped before decoding.
-  private def encapsulated(pem: String): String =
-    def boundary(line: String, keyword: String): Boolean = line.startsWith(s"-----$keyword ") && line.endsWith("-----")
-    @tailrec def go(rest: List[String], inside: Boolean, acc: List[String]): List[String] =
-      rest match
-        case Nil          => acc.reverse
-        case line :: tail =>
-          if inside then go(tail, !boundary(line, "END"), line :: acc)
-          else if boundary(line, "BEGIN") then go(tail, true, line :: acc)
-          else go(tail, false, acc)
-    go(pem.linesIterator.map(_.trim).toList, false, Nil).mkString("\n")
 
   extension (cert: Certificate)
     private[x509] def parsed: Parsed = cert
@@ -783,7 +749,7 @@ object Certificate:
       * implement or an RSA modulus below 2048 bits, and the remaining cases report the encoding the
       * backend refused.
       */
-    def publicKey: Eff[InvalidKey, ImportedPublicKey] = X509.verifyingKey(cert.parsed.spki)
+    def publicKey: Either[InvalidKey, ImportedPublicKey] = X509.verifyingKey(cert.parsed.spki)
 
     /** Start of the validity window, as epoch seconds. */
     def notBefore: Long = cert.parsed.notBefore
@@ -824,16 +790,17 @@ object Hostname:
     * stands; converting a U-label to its A-label is the caller's, since IDNA needs a Unicode
     * profile kufuli does not carry.
     */
-  def parse(name: String): Either[Malformed, Hostname] =
+  def parse(name: String): Either[codec.Malformed, Hostname] =
     val rooted = if name.endsWith(".") then name.substring(0, name.length - 1) else name
-    if rooted.isEmpty || !Names.validDnsBase(rooted) then Left(Malformed)
-    else if rooted.substring(rooted.lastIndexOf('.') + 1).forall(c => c >= '0' && c <= '9') then Left(Malformed)
+    if rooted.isEmpty || !Names.validDnsBase(rooted) then Left(codec.Malformed("not a DNS name in preferred name syntax"))
+    else if rooted.substring(rooted.lastIndexOf('.') + 1).forall(c => c >= '0' && c <= '9') then
+      Left(codec.Malformed("an IP literal, not a DNS name"))
     else Right(Names.foldAscii(rooted))
 
   /** The wire-text contract: decode IS `parse` (which case-folds, so the normalising decode stays
     * idempotent through re-encoding), encode the folded name.
     */
-  given valueCodec: ValueCodec.Aux[Hostname, Malformed] = ValueCodec(parse, h => h)
+  given valueCodec: ValueCodec.Aux[Hostname, codec.Malformed] = ValueCodec(parse, h => h)
 
   extension (h: Hostname) def value: String = h
 end Hostname
@@ -849,8 +816,8 @@ object TrustAnchors:
   /** The configuration flow: `Certificate.chain(pem).flatMap(TrustAnchors.of)` reports a
     * zero-certificate bundle once, in one vocabulary.
     */
-  def of(anchors: List[Certificate]): Either[Malformed, TrustAnchors] =
-    if anchors.isEmpty then Left(Malformed) else Right(new TrustAnchors(anchors))
+  def of(anchors: List[Certificate]): Either[codec.Malformed, TrustAnchors] =
+    if anchors.isEmpty then Left(codec.Malformed("no trust anchors")) else Right(new TrustAnchors(anchors))
 
 // What a chain is validated for; selects the extended-key-usage OID every path certificate must
 // permit. The entry point names the purpose, so this never reaches a caller.
@@ -1115,32 +1082,44 @@ private object engine:
     sub.sigScheme match
       case None         => Eff.fail(PathInvalid.UnsupportedAlgorithm)
       case Some(scheme) =>
-        X509
-          .verifyingKey(issuer.parsed.spki)
-          .mapError(X509.keyFailure)
-          .flatMap(key => verifyBy(scheme, key, Slice.of(sub.tbs), sub.signature).mapError(_ => PathInvalid.BadSignature))
+        Eff.from(
+          X509
+            .verifyingKey(issuer.parsed.spki)
+            .left
+            .map(X509.keyFailure)
+            .flatMap(key => verifyBy(scheme, key, Slice.of(sub.tbs), sub.signature).left.map(_ => PathInvalid.BadSignature))
+        )
+  end verifyOne
 
-  private[x509] def verifyBy(scheme: SigScheme, key: ImportedPublicKey, tbs: Slice[Read], sig: Array[Byte]): Eff[SignatureRejected, Unit] =
+  private[x509] def verifyBy(
+    scheme: SigScheme,
+    key: ImportedPublicKey,
+    tbs: Slice[Read],
+    sig: Array[Byte]): Either[SignatureRejected.type, Unit] =
     (scheme, key) match
-      case (SigScheme.Ed, ImportedPublicKey.Ed(k)) =>
-        Eff.from(Signature.of(Ed25519)(sig)).mapError(_ => SignatureRejected).flatMap(s => k.verify(tbs, s))
-      case (SigScheme.Ec(h), ImportedPublicKey.EcP256(k))    => ecVerify(P256, k, tbs, sig, h)
-      case (SigScheme.Ec(h), ImportedPublicKey.EcP384(k))    => ecVerify(P384, k, tbs, sig, h)
-      case (SigScheme.Ec(h), ImportedPublicKey.EcP521(k))    => ecVerify(P521, k, tbs, sig, h)
-      case (SigScheme.RsaPkcs1(h), ImportedPublicKey.Rsa(k)) =>
-        Eff.from(Signature.of(RSA)(sig)).mapError(_ => SignatureRejected).flatMap(s => k.verify(tbs, s, kufuli.RsaPkcs1(h)))
-      case (SigScheme.RsaPss(h), ImportedPublicKey.Rsa(k)) =>
-        Eff.from(Signature.of(RSA)(sig)).mapError(_ => SignatureRejected).flatMap(s => k.verify(tbs, s, kufuli.RsaPss(h)))
-      case _ => Eff.fail(SignatureRejected)
+      case (SigScheme.Ed, ImportedPublicKey.Ed25519(k)) =>
+        Signature.parse(Ed25519)(Slice.of(sig)).left.map(_ => SignatureRejected).flatMap(s => k.verify(tbs, s))
+      case (SigScheme.Ec(h), ImportedPublicKey.P256(k))      => ecVerify(P256, k, tbs, sig, h)
+      case (SigScheme.Ec(h), ImportedPublicKey.P384(k))      => ecVerify(P384, k, tbs, sig, h)
+      case (SigScheme.Ec(h), ImportedPublicKey.P521(k))      => ecVerify(P521, k, tbs, sig, h)
+      case (SigScheme.RsaPkcs1(h), ImportedPublicKey.RSA(k)) =>
+        Signature.parse(RSA)(Slice.of(sig)).left.map(_ => SignatureRejected).flatMap(s => k.verify(tbs, s, Scheme.RSAPKCS1(h)))
+      case (SigScheme.RsaPss(h), ImportedPublicKey.RSA(k)) =>
+        Signature.parse(RSA)(Slice.of(sig)).left.map(_ => SignatureRejected).flatMap(s => k.verify(tbs, s, Scheme.RSAPSS(h)))
+      case _ => Left(SignatureRejected)
 
-  private def ecVerify[C <: EcCurve](
-    curve: EcSpec[C],
+  private def ecVerify[C <: Curve](
+    curve: CurveSpec[C],
     key: PublicKey[C],
     tbs: Slice[Read],
     sig: Array[Byte],
-    hash: Sha2
-  )(using Verifying[C]): Eff[SignatureRejected, Unit] =
-    Eff.from(Signature.parse(curve)(Signature.Der(IArray.from(sig)))).mapError(_ => SignatureRejected).flatMap(s => key.verify(tbs, s, hash))
+    hash: HashSpec[? <: SHA2]
+  )(using Signing[C]): Either[SignatureRejected.type, Unit] =
+    Signature
+      .parse(curve)(Signature.DER(Slice.of(sig)))
+      .left
+      .map(_ => SignatureRejected)
+      .flatMap(s => key.verify(tbs, s, Scheme.ECDSA[C](hash)))
 end engine
 
 /** Verifies a stapled OCSP response the caller supplies (from the TLS handshake). No network I/O is
@@ -1206,7 +1185,7 @@ object OCSP:
       val s = Slice.of(response)
       val outcome =
         for
-          outer <- DER.read(s, 0, 0x30)
+          outer <- Tlv.read(s, 0, 0x30).left.map(_ => InvalidKey.Malformed)
           // Anything past the OCSPResponse is a second encoding of one staple, which is what lets a
           // cache or an audit log keyed on the bytes stop identifying the response.
           _ <- if outer.next == s.length then Right(()) else Left(InvalidKey.Malformed)
@@ -1301,16 +1280,10 @@ object OCSP:
   private def binds(entry: Entry, leaf: Certificate, issuer: Certificate): Eff[PathInvalid, Boolean] =
     if !Slice.of(entry.serial).contentEquals(Slice.of(leaf.parsed.serial)) then Eff.succeed(false)
     else
-      Eff.from(DER.spkiPublicBits(Slice.of(issuer.parsed.spki))).mapError(_ => PathInvalid.MalformedChain).flatMap { keyBits =>
-        digestBy(entry.hashOid, Slice.of(leaf.parsed.issuerDer)).flatMap { nameHash =>
-          digestBy(entry.hashOid, keyBits).map { keyHash =>
-            (nameHash, keyHash) match
-              case (Some(n), Some(k)) =>
-                Slice.of(Array.from(n.bytes.iterator)).contentEquals(Slice.of(entry.issuerNameHash)) &&
-                Slice.of(Array.from(k.bytes.iterator)).contentEquals(Slice.of(entry.issuerKeyHash))
-              case _ => false
-          }
-        }
+      Eff.from(DER.spkiBits(Slice.of(issuer.parsed.spki))).mapError(_ => PathInvalid.MalformedChain).map { keyBits =>
+        (digestBy(entry.hashOid, Slice.of(leaf.parsed.issuerDer)), digestBy(entry.hashOid, keyBits)) match
+          case (Some(n), Some(k)) => n.contentEquals(Slice.of(entry.issuerNameHash)) && k.contentEquals(Slice.of(entry.issuerKeyHash))
+          case _                  => false
       }
 
   private val oidSha1 = Array[Byte](0x2b, 0x0e, 0x03, 0x02, 0x1a)
@@ -1318,19 +1291,19 @@ object OCSP:
   private val oidSha384 = Array[Byte](0x60, 0x86.toByte, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02)
   private val oidSha512 = Array[Byte](0x60, 0x86.toByte, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03)
 
-  private def digestBy(oid: Array[Byte], data: Slice[Read]): Eff[PathInvalid, Option[Digest]] =
+  private def digestBy(oid: Array[Byte], data: Slice[Read]): Option[Slice[Read]] =
     val id = Slice.of(oid)
-    if id.contentEquals(Slice.of(oidSha1)) then Sha1.digest(data).map(Some(_))
-    else if id.contentEquals(Slice.of(oidSha256)) then Sha256.digest(data).map(Some(_))
-    else if id.contentEquals(Slice.of(oidSha384)) then Sha384.digest(data).map(Some(_))
-    else if id.contentEquals(Slice.of(oidSha512)) then Sha512.digest(data).map(Some(_))
-    else Eff.succeed(None)
+    if id.contentEquals(Slice.of(oidSha1)) then Some(SHA1.digest(data).toSlice)
+    else if id.contentEquals(Slice.of(oidSha256)) then Some(SHA256.digest(data).toSlice)
+    else if id.contentEquals(Slice.of(oidSha384)) then Some(SHA384.digest(data).toSlice)
+    else if id.contentEquals(Slice.of(oidSha512)) then Some(SHA512.digest(data).toSlice)
+    else None
 
   // CertID ::= SEQUENCE { hashAlgorithm AlgorithmIdentifier, issuerNameHash OCTET STRING,
   // issuerKeyHash OCTET STRING, serialNumber INTEGER }.
   private def certIdentity(
     s: Slice[Read],
-    certId: DER.Tlv
+    certId: Tlv
   ): Either[InvalidKey, (hashOid: Array[Byte], nameHash: Array[Byte], keyHash: Array[Byte], serial: Array[Byte])] =
     for
       algId <- within(s, certId.contentOff, 0x30, certId.next)
@@ -1361,8 +1334,8 @@ object OCSP:
   @tailrec private def readCerts(s: Slice[Read], off: Int, end: Int, acc: List[Array[Byte]]): Either[InvalidKey, List[Array[Byte]]] =
     if off >= end || acc.length >= maxResponderCerts then Right(acc.reverse)
     else
-      DER.read(s, off, 0x30) match
-        case Left(e)  => Left(e)
+      Tlv.read(s, off, 0x30) match
+        case Left(_)  => Left(InvalidKey.Malformed)
         case Right(c) => readCerts(s, c.next, end, s.slice(off, c.next).toArray :: acc)
 
   // RFC 6960 section 4.2.2.2: the responder is the issuing CA, or a certificate that CA signed and
@@ -1370,11 +1343,10 @@ object OCSP:
   // certificate cannot become a signer by being carried along.
   // A candidate the issuer signed but whose own key kufuli cannot import contributes no signer.
   // That is not a rejected signature, so it never enters the signature channel.
-  private def candidateKey(spki: Array[Byte]): UEff[Option[ImportedPublicKey]] =
-    X509.verifyingKey(spki).map(Some(_)).catchAll(_ => Eff.succeed(None))
+  private def candidateKey(spki: Array[Byte]): Option[ImportedPublicKey] = X509.verifyingKey(spki).toOption
 
   private def signerKeys(r: Basic, issuer: Certificate, at: Long): Eff[PathInvalid, List[ImportedPublicKey]] =
-    val own = X509.verifyingKey(issuer.parsed.spki).mapError(X509.keyFailure)
+    val own = Eff.from(X509.verifyingKey(issuer.parsed.spki).left.map(X509.keyFailure))
     val candidates = r.certs.flatMap(der => X509.parse(IArray.from(der)).toOption).filter(c => at >= c.notBefore && at <= c.notAfter)
     own.flatMap { issuerKey =>
       candidates
@@ -1386,25 +1358,25 @@ object OCSP:
             candidate.sigScheme match
               case None         => Eff.succeed(keys)
               case Some(scheme) =>
-                engine
-                  .verifyBy(scheme, issuerKey, Slice.of(candidate.tbs), candidate.signature)
-                  .flatMap(_ => candidateKey(candidate.spki))
-                  .map(_.fold(keys)(_ :: keys))
-                  .catchAll(_ => Eff.succeed(keys))
+                Eff.succeed(
+                  engine
+                    .verifyBy(scheme, issuerKey, Slice.of(candidate.tbs), candidate.signature)
+                    .toOption
+                    .flatMap(_ => candidateKey(candidate.spki))
+                    .fold(keys)(_ :: keys)
+                )
           }
         }
     }
   end signerKeys
 
   private def verifiedBy(keys: List[ImportedPublicKey], r: Basic): Eff[PathInvalid, Unit] =
-    keys
-      .map(key => engine.verifyBy(r.scheme, key, r.tbs, r.signature).mapError(_ => PathInvalid.BadSignature))
-      .reduceOption((first, next) => first.catchAll(_ => next))
-      .getOrElse(Eff.fail(PathInvalid.BadSignature))
+    Eff.from(if keys.exists(key => engine.verifyBy(r.scheme, key, r.tbs, r.signature).isRight) then Right(())
+    else Left(PathInvalid.BadSignature))
 
   // ResponseData ::= SEQUENCE { version [0] OPTIONAL, responderID CHOICE([1] byName/[2] byKey),
   // producedAt GeneralizedTime, responses SEQUENCE OF SingleResponse, ... }.
-  private def toResponses(s: Slice[Read], tbs: DER.Tlv): Either[InvalidKey, DER.Tlv] =
+  private def toResponses(s: Slice[Read], tbs: Tlv): Either[InvalidKey, Tlv] =
     def tagAt(off: Int): Int = if off < tbs.next then s(off) & 0xff else -1
     val afterVersion =
       if tagAt(tbs.contentOff) == 0xa0 then within(s, tbs.contentOff, 0xa0, tbs.next).map(_.next)
@@ -1454,9 +1426,10 @@ object OCSP:
         else Right(None)
     yield at >= from && until.forall(at <= _)
 
-  private def generalizedTime(s: Slice[Read], t: DER.Tlv): Either[InvalidKey, Long] =
+  private def generalizedTime(s: Slice[Read], t: Tlv): Either[InvalidKey, Long] =
     val str = new String(s.slice(t.contentOff, t.next).toArray, "US-ASCII")
     X509.parseTime(str, generalized = true).toRight(InvalidKey.Malformed)
 
-  private def within(s: Slice[Read], off: Int, tag: Int, limit: Int): Either[InvalidKey, DER.Tlv] = DER.within(s, off, tag, limit)
+  private def within(s: Slice[Read], off: Int, tag: Int, limit: Int): Either[InvalidKey, Tlv] =
+    Tlv.read(s, off, tag).filterOrElse(_.next <= limit, ()).left.map(_ => InvalidKey.Malformed)
 end OCSP

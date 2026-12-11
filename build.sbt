@@ -1,13 +1,13 @@
 scalaVersion := scala3
 organization := "africa.shuwari"
 startYear := Some(2026)
-homepage := Some(url("https://github.com/shuwariafrica/kufuli"))
+homepage := Some(uri("https://github.com/shuwariafrica/kufuli"))
 semanticdbEnabled := true
 versionScheme := Some("semver-spec")
-licenses := List("MIT" -> url("https://opensource.org/licenses/MIT"))
+licenses := List("MIT" -> uri("https://opensource.org/licenses/MIT"))
 scmInfo := Some(
   ScmInfo(
-    url("https://github.com/shuwariafrica/kufuli"),
+    uri("https://github.com/shuwariafrica/kufuli"),
     "scm:git:https://github.com/shuwariafrica/kufuli.git",
     Some("scm:git:git@github.com:shuwariafrica/kufuli.git")
   )
@@ -25,15 +25,13 @@ formattingSettings
 KufuliBuild.fixtureSettings
 
 def scala3 = "3.9.0"
-val boilerplate: ModuleID = "africa.shuwari" %% "boilerplate" % "0.16.0"
-val boilerplateEffect: ModuleID = "africa.shuwari" %% "boilerplate-effect" % "0.16.0"
-val boilerplateTestkit: ModuleID = "africa.shuwari" %% "boilerplate-testkit" % "0.16.0"
+val boilerplate: ModuleID = "africa.shuwari" %% "boilerplate" % "0.17.0"
+val boilerplateEffect: ModuleID = "africa.shuwari" %% "boilerplate-effect" % "0.17.0"
+val boilerplateTestkit: ModuleID = "africa.shuwari" %% "boilerplate-testkit" % "0.17.0"
 val jsoniter: ModuleID = "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-core" % "2.45.0"
 val bouncycastle: ModuleID = "org.bouncycastle" % "bcprov-jdk18on" % "1.87"
 val munit: ModuleID = "org.scalameta" %% "munit" % "1.3.6"
 val `munit-cats-effect`: ModuleID = "org.typelevel" %% "munit-cats-effect" % "2.2.1"
-
-def stubPublishGuard: List[Setting[?]] = List(publish / skip := true)
 
 val kufuli =
   projectMatrix
@@ -41,18 +39,30 @@ val kufuli =
     .settings(compilerSettings)
     .settings(fileHeaderSettings)
     .settings(publishSettings)
-    .settings(description := "Cross-platform cryptographic primitives, recipes, and rotation for Scala 3 on cats-effect")
-    .settings(libraryDependencies ++= Seq(boilerplate, boilerplateEffect))
-    .jvmPlatform(Seq(scala3), coreDirectDir)
-    .jsPlatform(Seq(scala3), jsSettings ++ jsNodeSourceDirs ++ coreDirectDir)
-    .jsPlatform(
-      Seq(scala3),
-      Seq(WebCryptoAxis),
-      (p: Project) => p.settings(jsSettings ++ jsBrowserSettings("kufuli") ++ coreStubDir ++ stubPublishGuard)
-    )
+    .settings(description := "Cryptography for Scala 3 over each platform's own back end: JCA, node:crypto and aws-lc")
+    .settings(libraryDependencies += boilerplate)
+    .jvmPlatform(Seq(scala3))
+    .jsPlatform(Seq(scala3), jsSettings ++ jsNodeSourceDirs)
     .snxPlatform(
       Seq(scala3),
-      NativePlatformPlugin.schemeSettings ++ coreDirectDir ++ NativePlatformPlugin.exportCrypto ++ NativePlatformPlugin.provisionAwsLc
+      NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.exportCrypto ++ NativePlatformPlugin.provisionAwsLc
+    )
+
+val `kufuli-effect` =
+  projectMatrix
+    .in(file("modules/effect"))
+    .settings(compilerSettings)
+    .settings(fileHeaderSettings)
+    .settings(publishSettings)
+    .settings(description := "kufuli's effect tier: every operation as an Eff, selected by one import")
+    .settings(libraryDependencies += boilerplateEffect)
+    .jvmPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.dependsOn(kufuli.jvm(scala3)))
+    .jsPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.settings(jsSettings).dependsOn(kufuli.js(scala3)))
+    .snxPlatform(
+      Seq(scala3),
+      Seq.empty[VirtualAxis],
+      (p: Project) =>
+        p.settings(NativePlatformPlugin.schemeSettings ++ NativePlatformPlugin.provisionAwsLc).dependsOn(kufuli.snxNative(scala3))
     )
 
 val `kufuli-jose` =
@@ -61,8 +71,8 @@ val `kufuli-jose` =
     .settings(compilerSettings)
     .settings(fileHeaderSettings)
     .settings(publishSettings)
-    .settings(description := "JOSE (JWT/JWS/JWE/JWK/COSE) over kufuli")
-    .settings(libraryDependencies ++= Seq(boilerplate, boilerplateEffect, jsoniter))
+    .settings(description := "JOSE and COSE over kufuli: JWS, JWT, JWK and COSE keys")
+    .settings(libraryDependencies ++= Seq(boilerplateEffect, jsoniter))
     .jvmPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.dependsOn(kufuli.jvm(scala3)))
     .jsPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.settings(jsSettings).dependsOn(kufuli.js(scala3)))
     .snxPlatform(
@@ -79,7 +89,7 @@ val `kufuli-password` =
     .settings(fileHeaderSettings)
     .settings(publishSettings)
     .settings(description := "Argon2id password hashing (PHC codec, policy rehash) over kufuli")
-    .settings(libraryDependencies ++= Seq(boilerplate, boilerplateEffect))
+    .settings(libraryDependencies += boilerplateEffect)
     .jvmPlatform(
       Seq(scala3),
       Seq.empty[VirtualAxis],
@@ -107,7 +117,7 @@ val `kufuli-x509` =
     .settings(fileHeaderSettings)
     .settings(publishSettings)
     .settings(description := "X.509 path validation and stapled-OCSP verification over kufuli")
-    .settings(libraryDependencies ++= Seq(boilerplate, boilerplateEffect))
+    .settings(libraryDependencies += boilerplateEffect)
     .jvmPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.dependsOn(kufuli.jvm(scala3)))
     .jsPlatform(Seq(scala3), Seq.empty[VirtualAxis], (p: Project) => p.settings(jsSettings).dependsOn(kufuli.js(scala3)))
     .snxPlatform(
@@ -123,7 +133,7 @@ val `kufuli-tests` =
     .settings(compilerSettings)
     .settings(fileHeaderSettings)
     .settings(publish / skip := true)
-    .settings(description := "Cross-platform stub-backed test suites for kufuli")
+    .settings(description := "kufuli's suites: every module on every platform")
     .settings(
       libraryDependencies += munit % Test,
       libraryDependencies += `munit-cats-effect` % Test,
@@ -139,23 +149,28 @@ val `kufuli-tests` =
       Seq.empty[VirtualAxis],
       (p: Project) =>
         p.enablePlugins(WycheproofPlugin)
-          .settings(wycheproofSettings ++ corpusSettings ++ testDir("kat"))
-          .dependsOn(kufuli.jvm(scala3), `kufuli-jose`.jvm(scala3), `kufuli-x509`.jvm(scala3), `kufuli-password`.jvm(scala3))
+          .settings(wycheproofSettings ++ corpusSettings)
+          .dependsOn(
+            kufuli.jvm(scala3),
+            `kufuli-effect`.jvm(scala3),
+            `kufuli-jose`.jvm(scala3),
+            `kufuli-x509`.jvm(scala3),
+            `kufuli-password`.jvm(scala3)
+          )
     )
     .jsPlatform(
       Seq(scala3),
       Seq.empty[VirtualAxis],
       (p: Project) =>
         p.enablePlugins(WycheproofPlugin)
-          .settings(jsSettings ++ wycheproofSettings ++ corpusSettings ++ testDir("kat"))
-          .dependsOn(kufuli.js(scala3), `kufuli-jose`.js(scala3), `kufuli-x509`.js(scala3), `kufuli-password`.js(scala3))
-    )
-    .jsPlatform(
-      Seq(scala3),
-      Seq(WebCryptoAxis),
-      (p: Project) =>
-        p.settings(jsSettings)
-          .dependsOn(kufuli.finder(VirtualAxis.js, WebCryptoAxis)(scala3))
+          .settings(jsSettings ++ jsNodeSourceDirs ++ wycheproofSettings ++ corpusSettings ++ derivesTests)
+          .dependsOn(
+            kufuli.js(scala3),
+            `kufuli-effect`.js(scala3),
+            `kufuli-jose`.js(scala3),
+            `kufuli-x509`.js(scala3),
+            `kufuli-password`.js(scala3)
+          )
     )
     .snxPlatform(
       Seq(scala3),
@@ -163,11 +178,12 @@ val `kufuli-tests` =
       (p: Project) =>
         p.enablePlugins(WycheproofPlugin)
           .settings(
-            wycheproofSettings ++ corpusSettings ++ NativePlatformPlugin.testLinkSettings ++ NativePlatformPlugin.provisionAwsLc ++
-              NativePlatformPlugin.provisionArgon2 ++ testDir("kat") ++ testDir("misuse")
+            wycheproofSettings ++ corpusSettings ++ derivesTests ++ NativePlatformPlugin.testLinkSettings ++ NativePlatformPlugin.provisionAwsLc ++
+              NativePlatformPlugin.provisionArgon2
           )
           .dependsOn(
             kufuli.snxNative(scala3),
+            `kufuli-effect`.snxNative(scala3),
             `kufuli-jose`.snxNative(scala3),
             `kufuli-x509`.snxNative(scala3),
             `kufuli-password`.snxNative(scala3)
@@ -179,23 +195,15 @@ val `kufuli-jvm` =
     .in(file(".jvm"))
     .jvmPlatform(Seq(scala3))
     .settings(publish / skip := true)
-    .aggregate(kufuli, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
+    .aggregate(kufuli, `kufuli-effect`, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
 
 val `kufuli-js` =
   projectMatrix
     .in(file(".js"))
-    .jsPlatform(
-      Seq(scala3),
-      Seq.empty[VirtualAxis],
-      (p: Project) =>
-        p.aggregate(
-          kufuli.finder(VirtualAxis.js, WebCryptoAxis)(scala3),
-          `kufuli-tests`.finder(VirtualAxis.js, WebCryptoAxis)(scala3)
-        )
-    )
+    .jsPlatform(Seq(scala3))
     .defaultAxes(VirtualAxis.js, VirtualAxis.scalaABIVersion(scala3))
     .settings(publish / skip := true)
-    .aggregate(kufuli, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
+    .aggregate(kufuli, `kufuli-effect`, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
 
 val `kufuli-native` =
   projectMatrix
@@ -203,7 +211,7 @@ val `kufuli-native` =
     .snxPlatform(Seq(scala3))
     .defaultAxes(SNX.axis, VirtualAxis.scalaABIVersion(scala3))
     .settings(publish / skip := true)
-    .aggregate(kufuli, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
+    .aggregate(kufuli, `kufuli-effect`, `kufuli-jose`, `kufuli-password`, `kufuli-x509`, `kufuli-tests`)
 
 def jsSettings: List[Setting[?]] = List(
   scalaJSLinkerConfig ~= { _.withModuleKind(ModuleKind.ESModule) },
@@ -215,23 +223,8 @@ def jsNodeSourceDirs: List[Setting[?]] = List(
   Test / unmanagedSourceDirectories += (Test / sourceDirectory).value / "scalajs-node"
 )
 
-def coreStubDir: List[Setting[?]] =
-  List(Compile / unmanagedSourceDirectories += (Compile / sourceDirectory).value / "scala-stub")
-def coreDirectDir: List[Setting[?]] =
-  List(Compile / unmanagedSourceDirectories += (Compile / sourceDirectory).value / "scala-direct")
-def jsBrowserSettings(base: String): List[Setting[?]] = List(
-  moduleName := s"$base-browser",
-  Compile / unmanagedSourceDirectories += (Compile / sourceDirectory).value / "scalajs-browser",
-  Test / unmanagedSourceDirectories += (Test / sourceDirectory).value / "scalajs-browser",
-  Compile / unmanagedSourceDirectories := (Compile / unmanagedSourceDirectories).value.distinct,
-  Test / unmanagedSourceDirectories := (Test / unmanagedSourceDirectories).value.distinct
-)
-
-// One test source set per capability grouping added to rows that implement the grouping. `kat` is the three rows with a
-// real provider; `misuse` is Native alone, which is the only backend carrying XChaCha20-Poly1305 and AES-256-GCM-SIV
-def testDir(name: String): List[Setting[?]] = List(
-  Test / unmanagedSourceDirectories += (Test / sourceDirectory).value / name
-)
+// The cases for a public key derived from a private one, on the back ends that derive it (Node, aws-lc).
+def derivesTests: List[Setting[?]] = List(Test / unmanagedSourceDirectories += (Test / sourceDirectory).value / "scala-derives")
 
 def corpusSettings: List[Setting[?]] = List(
   Test / KufuliBuild.corpusGenerate := Def.uncached {
@@ -372,7 +365,7 @@ def publishSettings: List[Setting[?]] = List(
       "arashi01",
       "Ali Rashid",
       "https://github.com/arashi01",
-      url("https://github.com/arashi01")
+      uri("https://github.com/arashi01")
     )
   )
 )
@@ -380,7 +373,7 @@ def publishSettings: List[Setting[?]] = List(
 // the release form of this gate is `KUFULI_RELEASE_GATE=true sbt suites`.
 addCommandAlias(
   "suites",
-  "kufuli-tests/Test/testOnly *; kufuli-testsJS/Test/testOnly *; kufuli-testsNative/Test/testOnly *; kufuli-testsJS-browser/Test/testOnly *"
+  "kufuli-tests/Test/testOnly *; kufuli-testsJS/Test/testOnly *; kufuli-testsNative/Test/testOnly *"
 )
 
 addCommandAlias("format", "scalafixAll; scalafmtAll; scalafmtSbt; headerCreateAll")

@@ -33,6 +33,7 @@ import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.TypedError
 import boilerplate.ValueCodec
+import boilerplate.codec
 import boilerplate.codec.Base64Url
 import boilerplate.effect.Eff
 import boilerplate.effect.UEff
@@ -40,8 +41,7 @@ import com.github.plokhotnyuk.jsoniter_scala.core.*
 
 import kufuli.*
 
-sealed abstract class JoseError(message: String, cause: Option[Throwable]) extends TypedError(message, cause):
-  def this(message: String) = this(message, None)
+sealed abstract class JoseError(message: String) extends TypedError(message, None)
 
 /** A JSON value carried in a JWT's custom claims, nesting included (DPoP's `cnf`). */
 sealed abstract class JoseValue derives CanEqual
@@ -197,7 +197,11 @@ sealed trait JwsAlg derives CanEqual:
   def name: String
 object JwsAlg:
   sealed abstract class Asymmetric[K <: SignatureAlgorithm](val name: String, val scheme: Scheme[K]) extends JwsAlg
-  sealed abstract class Symmetric[H <: MacAlgorithm](val name: String) extends JwsAlg
+
+  /** A MAC algorithm: its key is at least its hash's length (RFC 7518 3.2), checked when signing
+    * and when verifying.
+    */
+  sealed abstract class Symmetric[H <: HashAlgorithm](val name: String, private[jose] val hash: HashSpec[H]) extends JwsAlg
 
   private val values: List[JwsAlg] = List(ES256, ES384, ES512, EdDSA, PS256, RS256, HS256, HS384, HS512)
 
@@ -212,57 +216,41 @@ object JwsAlg:
   )
 end JwsAlg
 
-case object ES256 extends JwsAlg.Asymmetric[P256]("ES256", ECDSA(Sha256))
-case object ES384 extends JwsAlg.Asymmetric[P384]("ES384", ECDSA(Sha384))
-case object ES512 extends JwsAlg.Asymmetric[P521]("ES512", ECDSA(Sha512))
+case object ES256 extends JwsAlg.Asymmetric[P256]("ES256", Scheme.ECDSA(SHA256))
+case object ES384 extends JwsAlg.Asymmetric[P384]("ES384", Scheme.ECDSA(SHA384))
+case object ES512 extends JwsAlg.Asymmetric[P521]("ES512", Scheme.ECDSA(SHA512))
 
 /** Emits the standards-current registry value `Ed25519` (RFC 9864) and verifies BOTH `Ed25519` and
   * the legacy polymorphic `EdDSA` into this one arm; the identifier keeps the algorithm's invariant
   * name.
   */
-case object EdDSA extends JwsAlg.Asymmetric[Ed25519]("Ed25519", kufuli.Ed):
+case object EdDSA extends JwsAlg.Asymmetric[Ed25519]("Ed25519", Scheme.Default.ed25519.scheme):
   override def accepts(header: String): Boolean = header == "Ed25519" || header == "EdDSA"
-case object PS256 extends JwsAlg.Asymmetric[RSA]("PS256", RsaPss(Sha256))
-case object RS256 extends JwsAlg.Asymmetric[RSA]("RS256", RsaPkcs1(Sha256))
-case object HS256 extends JwsAlg.Symmetric[HmacSha256]("HS256")
-case object HS384 extends JwsAlg.Symmetric[HmacSha384]("HS384")
-case object HS512 extends JwsAlg.Symmetric[HmacSha512]("HS512")
+case object PS256 extends JwsAlg.Asymmetric[RSA]("PS256", Scheme.RSAPSS(SHA256))
+case object RS256 extends JwsAlg.Asymmetric[RSA]("RS256", Scheme.RSAPKCS1(SHA256))
+case object HS256 extends JwsAlg.Symmetric[SHA256]("HS256", SHA256)
+case object HS384 extends JwsAlg.Symmetric[SHA384]("HS384", SHA384)
+case object HS512 extends JwsAlg.Symmetric[SHA512]("HS512", SHA512)
 
 /** A compact-serialised JWT; sign and verify via [[JWT$ JWT]]. */
 opaque type JWT = String
 object JWT:
   given CanEqual[JWT, JWT] = CanEqual.derived
-  // Payload-free rejections are a class plus a co-named object, and type positions name the CLASS:
-  // a union of singleton types does not survive the TypeTest reification `either`/`catchAll` rely on
-// (re-tested at each toolchain adoption, last at Scala 3.9.0-RC5: still broken; drop the
-// class+object shape for plain case objects when the erasure defect is fixed).
   sealed abstract class Rejected(message: String) extends JoseError(message)
-  sealed abstract class Malformed private[jose] () extends Rejected("not a JWS compact serialization")
-  case object Malformed extends Malformed
-  sealed abstract class BadSignature private[jose] () extends Rejected("signature verification failed")
-  case object BadSignature extends BadSignature
-  sealed abstract class Expired private[jose] () extends Rejected("token expired")
-  case object Expired extends Expired
-  sealed abstract class NotYetValid private[jose] () extends Rejected("token not yet valid")
-  case object NotYetValid extends NotYetValid
-  sealed abstract class IssuerMismatch private[jose] () extends Rejected("issuer mismatch")
-  case object IssuerMismatch extends IssuerMismatch
-  sealed abstract class AudienceMismatch private[jose] () extends Rejected("audience mismatch")
-  case object AudienceMismatch extends AudienceMismatch
-  sealed abstract class UntrustedAlgorithm private[jose] () extends Rejected("algorithm not in the allowlist")
-  case object UntrustedAlgorithm extends UntrustedAlgorithm
-  sealed abstract class UnknownKey private[jose] () extends Rejected("no key for the token's kid")
-  case object UnknownKey extends UnknownKey
-  sealed abstract class KeyAlgorithmMismatch private[jose] () extends Rejected("key does not match the token's algorithm")
-  case object KeyAlgorithmMismatch extends KeyAlgorithmMismatch
-  sealed abstract class MissingExpiry private[jose] () extends Rejected("token carries no expiry")
-  case object MissingExpiry extends MissingExpiry
-  sealed abstract class TypeMismatch private[jose] () extends Rejected("header typ mismatch")
-  case object TypeMismatch extends TypeMismatch
-  sealed abstract class MissingHeaderKey private[jose] () extends Rejected("no jwk in the protected header")
-  case object MissingHeaderKey extends MissingHeaderKey
-  sealed abstract class UnsupportedExtension private[jose] () extends Rejected("unsupported critical header extension")
-  case object UnsupportedExtension extends UnsupportedExtension
+  case object Malformed extends Rejected("not a JWS compact serialization")
+  case object BadSignature extends Rejected("signature verification failed")
+  case object Expired extends Rejected("token expired")
+  case object NotYetValid extends Rejected("token not yet valid")
+  case object IssuerMismatch extends Rejected("issuer mismatch")
+  case object AudienceMismatch extends Rejected("audience mismatch")
+  case object UntrustedAlgorithm extends Rejected("algorithm not in the allowlist")
+  case object UnknownKey extends Rejected("no key for the token's kid")
+  case object KeyAlgorithmMismatch extends Rejected("key does not match the token's algorithm")
+  case object MissingExpiry extends Rejected("token carries no expiry")
+  case object TypeMismatch extends Rejected("header typ mismatch")
+  case object MissingHeaderKey extends Rejected("no jwk in the protected header")
+  case object UnsupportedExtension extends Rejected("unsupported critical header extension")
+  case object KeyTooShort extends Rejected("HMAC key shorter than its hash (RFC 7518 3.2)")
 
   /** Claim set under construction: start from [[Claims.empty]] and refine with the withers
     * (`Claims.empty.subject("u").audience("api").expiresIn(1.hour).id(jti)`), each of which owns
@@ -342,11 +330,11 @@ object JWT:
     /** Validated construction from a runtime-assembled allowlist (a configuration-loaded set); a
       * literal list uses the varargs constructors, where emptiness cannot be written.
       */
-    def of(audience: String, algorithms: Set[JwsAlg]): Either[kufuli.Malformed, Policy] =
-      if algorithms.isEmpty then Left(kufuli.Malformed) else Right(new Policy(Some(audience), algorithms, None, 0L, true))
+    def of(audience: String, algorithms: Set[JwsAlg]): Either[codec.Malformed, Policy] =
+      if algorithms.isEmpty then Left(codec.Malformed("no algorithms")) else Right(new Policy(Some(audience), algorithms, None, 0L, true))
     @targetName("ofUnaudienced")
-    def of(algorithms: Set[JwsAlg]): Either[kufuli.Malformed, Policy] =
-      if algorithms.isEmpty then Left(kufuli.Malformed) else Right(new Policy(None, algorithms, None, 0L, true))
+    def of(algorithms: Set[JwsAlg]): Either[codec.Malformed, Policy] =
+      if algorithms.isEmpty then Left(codec.Malformed("no algorithms")) else Right(new Policy(None, algorithms, None, 0L, true))
     given CanEqual[Policy, Policy] = CanEqual.derived
     extension (p: Policy)
       def issuer(value: String): Policy = new Policy(p.audience, p.algorithms, Some(value), p.clockSkew, p.requireExpiry)
@@ -379,7 +367,7 @@ object JWT:
   final case class Unverified(issuer: Option[String], kid: Option[String], algorithm: String)
   object Unverified:
     given CanEqual[Unverified, Unverified] = CanEqual.derived
-  def peek(token: String): Either[Malformed, Unverified] =
+  def peek(token: String): Either[Malformed.type, Unverified] =
     parse(token) match
       case Right(p) => Right(Unverified(claimString(p.payload, "iss"), p.kid, p.algName))
       case Left(_)  => Left(Malformed)
@@ -414,8 +402,8 @@ object JWT:
     val s = Base64Url.encode(header.getBytes("UTF-8")) + "." + Base64Url.encode(payload.getBytes("UTF-8"))
     (s, Slice.of(s.getBytes("US-ASCII")))
 
-  private def assemble[A <: Algorithm](input: String, sig: Signature[A]): JWT =
-    input + "." + Base64Url.encode(Array.from(sig.bytes.iterator))
+  private def assemble(input: String, sig: boilerplate.Bytes): JWT =
+    input + "." + Base64Url.encode(sig.toSlice.toArray)
 
   /** Sign at explicit time `at` (epoch seconds; stamps `iat`, resolves `expiresIn`). The alg fixes
     * the key type: `JWT.sign(claims, ES256, at)(p256Key)`.
@@ -429,16 +417,21 @@ object JWT:
   private def sign[K <: SignatureAlgorithm](claims: Claims, alg: JwsAlg.Asymmetric[K], kid: Option[String], at: Long)(
     key: PrivateKey[K]
   )(using s: Signing[K]): UEff[JWT] =
-    Eff.suspend(signingInput(headerJson(alg, kid), payloadJson(claims, at))).flatMap { (input, bytes) =>
-      s.sign(key, bytes, alg.scheme).map(assemble(input, _))
+    Eff.suspend {
+      val (input, bytes) = signingInput(headerJson(alg, kid), payloadJson(claims, at))
+      assemble(input, key.sign(bytes, alg.scheme).bytes)
     }
 
+  /** A key under its hash's length is [[KeyTooShort]] (RFC 7518 3.2). */
   @targetName("signMac")
-  def sign[H <: MacAlgorithm](claims: Claims, alg: JwsAlg.Symmetric[H], at: Long)(key: SecretKey[H])(using
+  def sign[H <: HashAlgorithm](claims: Claims, alg: JwsAlg.Symmetric[H], at: Long)(key: SecretKey[HMAC[H]])(using
     m: MAC[H]
-  ): UEff[JWT] =
-    Eff.suspend(signingInput(headerJson(alg, None), payloadJson(claims, at))).flatMap { (input, bytes) =>
-      m.sign(key, bytes).map(assemble(input, _))
+  ): Eff[Rejected, JWT] =
+    Eff.delay {
+      if key.length < alg.hash.length then Left(KeyTooShort)
+      else
+        val (input, bytes) = signingInput(headerJson(alg, None), payloadJson(claims, at))
+        Right(assemble(input, key.tag(bytes).bytes))
     }
 
   /** Sign with the verification key embedded in the protected header (`jwk`, canonical members
@@ -449,34 +442,33 @@ object JWT:
     */
   def sign(claims: Claims, alg: JwsAlg.Asymmetric[Ed25519], typ: String, headerKey: PublicKey[Ed25519], at: Long)(
     key: PrivateKey[Ed25519]
-  )(using s: Signing[Ed25519], ks: EdKeys): Eff[KeyNotExportable, JWT] =
-    headerKey.raw.flatMap(x => signWithHeader(claims, alg, typ, Json.obj(JWK.canonicalEd(x.bytes)), at)(key))
+  )(using s: Signing[Ed25519], ks: RawKeys[Ed25519]): UEff[JWT] =
+    Eff.defer(signWithHeader(claims, alg, typ, Json.obj(JWK.canonicalEd(headerKey.raw.toSlice.toArray)), at)(key))
 
   @targetName("signHeaderEc")
-  def sign[C <: EcCurve](claims: Claims, alg: JwsAlg.Asymmetric[C], typ: String, headerKey: PublicKey[C], at: Long)(
+  def sign[C <: Curve](claims: Claims, alg: JwsAlg.Asymmetric[C], typ: String, headerKey: PublicKey[C], at: Long)(
     key: PrivateKey[C]
-  )(using s: Signing[C], ks: EcKeys[C], spec: EcSpec[C]): Eff[KeyNotExportable, JWT] =
+  )(using s: Signing[C], ks: Keys[C], spec: CurveSpec[C]): UEff[JWT] =
     val crv = spec.fieldLength match
       case 32 => "P-256"
       case 48 => "P-384"
       case _  => "P-521"
-    headerKey.sec1.flatMap(s1 => signWithHeader(claims, alg, typ, Json.obj(JWK.canonicalEc(crv, s1.bytes, spec.fieldLength)), at)(key))
+    Eff.defer(signWithHeader(claims, alg, typ, Json.obj(JWK.canonicalEc(crv, JWK.point(headerKey.spki), spec.fieldLength)), at)(key))
 
   @targetName("signHeaderRsa")
   def sign(claims: Claims, alg: JwsAlg.Asymmetric[RSA], typ: String, headerKey: PublicKey[RSA], at: Long)(
     key: PrivateKey[RSA]
-  )(using s: Signing[RSA], ks: RsaKeys): Eff[KeyNotExportable, JWT] =
-    headerKey.components.flatMap(c => signWithHeader(claims, alg, typ, Json.obj(JWK.canonicalRsa(c)), at)(key))
+  )(using s: Signing[RSA], ks: Keys[RSA]): UEff[JWT] =
+    Eff.defer(signWithHeader(claims, alg, typ, Json.obj(JWK.canonicalRsa(headerKey.spki)), at)(key))
 
   private def signWithHeader[K <: SignatureAlgorithm](claims: Claims, alg: JwsAlg.Asymmetric[K], typ: String, jwkJson: String, at: Long)(
     key: PrivateKey[K]
   )(using s: Signing[K]): UEff[JWT] =
-    Eff
-      .suspend {
-        val header = Json.obj(List("alg" -> Json.str(alg.name), "jwk" -> jwkJson, "typ" -> Json.str(typ)))
-        signingInput(header, payloadJson(claims, at))
-      }
-      .flatMap((input, bytes) => s.sign(key, bytes, alg.scheme).map(assemble(input, _)))
+    Eff.suspend {
+      val header = Json.obj(List("alg" -> Json.str(alg.name), "jwk" -> jwkJson, "typ" -> Json.str(typ)))
+      val (input, bytes) = signingInput(header, payloadJson(claims, at))
+      assemble(input, key.sign(bytes, alg.scheme).bytes)
+    }
 
   final private case class Parsed(
     algName: String,
@@ -603,11 +595,11 @@ object JWT:
     * public-key set, is [[KeyAlgorithmMismatch]], which no refetch fixes.
     */
   def verify(token: String, keys: JwkSet, policy: Policy, now: Long)(using
-    ed: Verifying[Ed25519],
-    p256: Verifying[P256],
-    p384: Verifying[P384],
-    p521: Verifying[P521],
-    rsa: Verifying[RSA]
+    ed: Signing[Ed25519],
+    p256: Signing[P256],
+    p384: Signing[P384],
+    p521: Signing[P521],
+    rsa: Signing[RSA]
   ): Eff[Rejected, Verified] =
     parsed(token).flatMap { parsed =>
       policy.algorithms.find(_.accepts(parsed.algName)) match
@@ -623,27 +615,26 @@ object JWT:
     }
 
   private def verifyArm(parsed: Parsed, alg: JwsAlg.Asymmetric[?], key: ImportedPublicKey)(using
-    ed: Verifying[Ed25519],
-    p256: Verifying[P256],
-    p384: Verifying[P384],
-    p521: Verifying[P521],
-    rsa: Verifying[RSA]
+    ed: Signing[Ed25519],
+    p256: Signing[P256],
+    p384: Signing[P384],
+    p521: Signing[P521],
+    rsa: Signing[RSA]
   ): Eff[Rejected, Unit] =
-    val outcome: Either[Rejected, Eff[SignatureRejected, Unit]] = (alg, key) match
-      case (EdDSA, ImportedPublicKey.Ed(k)) =>
-        Signature.of(Ed25519)(parsed.signature).map(s => ed.verify(k, parsed.input, s, EdDSA.scheme)).left.map(_ => Malformed)
-      case (ES256, ImportedPublicKey.EcP256(k)) =>
-        Signature.of(P256)(parsed.signature).map(s => p256.verify(k, parsed.input, s, ES256.scheme)).left.map(_ => Malformed)
-      case (ES384, ImportedPublicKey.EcP384(k)) =>
-        Signature.of(P384)(parsed.signature).map(s => p384.verify(k, parsed.input, s, ES384.scheme)).left.map(_ => Malformed)
-      case (ES512, ImportedPublicKey.EcP521(k)) =>
-        Signature.of(P521)(parsed.signature).map(s => p521.verify(k, parsed.input, s, ES512.scheme)).left.map(_ => Malformed)
-      case (a @ (PS256 | RS256), ImportedPublicKey.Rsa(k)) =>
-        Signature.of(RSA)(parsed.signature).map(s => rsa.verify(k, parsed.input, s, a.scheme)).left.map(_ => Malformed)
+    val sig = Slice.of(parsed.signature)
+    val outcome: Either[Rejected, Either[SignatureRejected.type, Unit]] = (alg, key) match
+      case (EdDSA, ImportedPublicKey.Ed25519(k)) =>
+        Signature.parse(Ed25519)(sig).map(s => k.verify(parsed.input, s, EdDSA.scheme)).left.map(_ => Malformed)
+      case (ES256, ImportedPublicKey.P256(k)) =>
+        Signature.parse(P256)(sig).map(s => k.verify(parsed.input, s, ES256.scheme)).left.map(_ => Malformed)
+      case (ES384, ImportedPublicKey.P384(k)) =>
+        Signature.parse(P384)(sig).map(s => k.verify(parsed.input, s, ES384.scheme)).left.map(_ => Malformed)
+      case (ES512, ImportedPublicKey.P521(k)) =>
+        Signature.parse(P521)(sig).map(s => k.verify(parsed.input, s, ES512.scheme)).left.map(_ => Malformed)
+      case (a @ (PS256 | RS256), ImportedPublicKey.RSA(k)) =>
+        Signature.parse(RSA)(sig).map(s => k.verify(parsed.input, s, a.scheme)).left.map(_ => Malformed)
       case _ => Left(KeyAlgorithmMismatch)
-    outcome match
-      case Left(r)  => Eff.fail(r)
-      case Right(v) => v.mapError(_ => BadSignature: Rejected)
+    Eff.from(outcome.flatMap(_.left.map(_ => BadSignature)))
   end verifyArm
 
   /** Verify a token under the key carried in its own protected header (`jwk`), enforcing the
@@ -655,16 +646,11 @@ object JWT:
     * decision); a symmetric algorithm never verifies here ([[KeyAlgorithmMismatch]]).
     */
   def verifyWithHeaderKey(token: String, typ: String, policy: Policy, now: Long)(using
-    ed: Verifying[Ed25519],
-    p256: Verifying[P256],
-    p384: Verifying[P384],
-    p521: Verifying[P521],
-    rsa: Verifying[RSA],
-    edK: EdKeys,
-    p256K: EcKeys[P256],
-    p384K: EcKeys[P384],
-    p521K: EcKeys[P521],
-    rsaK: RsaKeys
+    ed: Signing[Ed25519],
+    p256: Signing[P256],
+    p384: Signing[P384],
+    p521: Signing[P521],
+    rsa: Signing[RSA]
   ): Eff[Rejected, (Verified, JWK)] =
     parsed(token).flatMap { parsed =>
       policy.algorithms.find(_.accepts(parsed.algName)) match
@@ -677,9 +663,8 @@ object JWT:
           else
             parsed.header.get("jwk") match
               case Some(JoseValue.Obj(fields)) =>
-                JWK
-                  .parse(Json.value(JoseValue.Obj(fields)))
-                  .mapError(_ => Malformed: Rejected)
+                Eff
+                  .from(JWK.parse(Json.value(JoseValue.Obj(fields))).left.map(_ => Malformed: Rejected))
                   .flatMap(jwk => verifyArm(parsed, alg, jwk.key).flatMap(_ => Eff.from(checkClaims(parsed, policy, now))).map(v => (v, jwk)))
               case _ => Eff.fail(MissingHeaderKey)
         case Some(_) => Eff.fail(KeyAlgorithmMismatch)
@@ -687,45 +672,44 @@ object JWT:
 
   /** Single-key verification for the fixed-key deployment (no JwkSet indirection). */
   def verify[K <: SignatureAlgorithm](token: String, alg: JwsAlg.Asymmetric[K], key: PublicKey[K], policy: Policy, now: Long)(using
-    v: Verifying[K]
+    v: Signing[K]
   ): Eff[Rejected, Verified] =
     parsed(token).flatMap { parsed =>
       if !policy.algorithms.exists(_.accepts(parsed.algName)) then Eff.fail(UntrustedAlgorithm)
       else if !alg.accepts(parsed.algName) then Eff.fail(KeyAlgorithmMismatch)
       else
-        Eff.from(sigOf(alg, parsed.signature)).flatMap { s =>
-          v.verify(key, parsed.input, s, alg.scheme)
-            .mapError(_ => BadSignature: Rejected)
-            .flatMap(_ => Eff.from(checkClaims(parsed, policy, now)))
-        }
+        Eff.from(
+          sigOf(alg, parsed.signature)
+            .flatMap(s => key.verify(parsed.input, s, alg.scheme).left.map(_ => BadSignature))
+            .flatMap(_ => checkClaims(parsed, policy, now))
+        )
     }
 
   @targetName("verifyMac")
-  def verify[H <: MacAlgorithm](token: String, alg: JwsAlg.Symmetric[H], key: SecretKey[H], policy: Policy, now: Long)(using
+  def verify[H <: HashAlgorithm](token: String, alg: JwsAlg.Symmetric[H], key: SecretKey[HMAC[H]], policy: Policy, now: Long)(using
     m: MAC[H]
   ): Eff[Rejected, Verified] =
     parsed(token).flatMap { parsed =>
-      if !policy.algorithms.exists(_.accepts(parsed.algName)) then Eff.fail(UntrustedAlgorithm)
+      if key.length < alg.hash.length then Eff.fail(KeyTooShort)
+      else if !policy.algorithms.exists(_.accepts(parsed.algName)) then Eff.fail(UntrustedAlgorithm)
       else if !alg.accepts(parsed.algName) then Eff.fail(KeyAlgorithmMismatch)
       else
-        m.sign(key, parsed.input).flatMap { computed =>
-          if Slice.of(Array.from(computed.bytes.iterator)).constantTimeEquals(Slice.of(parsed.signature))
-          then Eff.from(checkClaims(parsed, policy, now))
-          else Eff.fail(BadSignature)
-        }
+        Tag.parse(HMAC(alg.hash))(Slice.of(parsed.signature)) match
+          case Left(_) => Eff.fail(BadSignature)
+          case Right(tag) => Eff.from(key.verify(parsed.input, tag).left.map(_ => BadSignature).flatMap(_ => checkClaims(parsed, policy, now)))
     }
 
-  // Re-tag the validated octets to the algorithm the alg match proves (Signature is opaque
-  // Array[Byte]; `of` validated the length, then the original bytes carry the algorithm K).
+  // The length the alg match proves is checked by the family's own parse; the octets then carry the
+  // algorithm K the arm names.
   private def sigOf[K <: SignatureAlgorithm](alg: JwsAlg.Asymmetric[K], bytes: Array[Byte]): Either[Rejected, Signature[K]] =
-    def retag(v: Either[kufuli.Malformed, ?]): Either[kufuli.Malformed, Signature[K]] = v.map(_ => Signature.unsafe[K](bytes.clone))
-    val parsed: Either[kufuli.Malformed, Signature[K]] = alg match
-      case ES256 => retag(Signature.of(P256)(bytes))
-      case ES384 => retag(Signature.of(P384)(bytes))
-      case ES512 => retag(Signature.of(P521)(bytes))
-      case EdDSA => retag(Signature.of(Ed25519)(bytes))
-      case _     => retag(Signature.of(RSA)(bytes))
-    parsed.left.map(_ => Malformed)
+    val s = Slice.of(bytes)
+    val checked: Either[codec.Malformed, Unit] = alg match
+      case ES256 => Signature.parse(P256)(s).map(_ => ())
+      case ES384 => Signature.parse(P384)(s).map(_ => ())
+      case ES512 => Signature.parse(P521)(s).map(_ => ())
+      case EdDSA => Signature.parse(Ed25519)(s).map(_ => ())
+      case _     => Signature.parse(RSA)(s).map(_ => ())
+    checked.left.map(_ => Malformed).map(_ => Signature.adopt[K](bytes.clone))
 end JWT
 
 /** A public key in JWK form (RFC 7517/7518): its JSON document plus the parsed key arm. Build the
@@ -750,98 +734,101 @@ object JWK:
   private def withKid(kid: Option[String], canonical: List[(String, String)]): String =
     Json.obj((canonical ++ kid.map(k => "kid" -> Json.str(k)).toList).sortBy(_._1))
 
-  private[jose] def canonicalEd(x: IArray[Byte]): List[(String, String)] =
-    List("crv" -> Json.str("Ed25519"), "kty" -> Json.str("OKP"), "x" -> Json.str(Base64Url.encode(Array.from(x.iterator))))
-  private[jose] def canonicalEc(crv: String, sec1: IArray[Byte], fieldLength: Int): List[(String, String)] =
-    val x = Array.from(sec1.iterator.slice(1, 1 + fieldLength))
-    val y = Array.from(sec1.iterator.drop(1 + fieldLength))
+  private[jose] def canonicalEd(x: Array[Byte]): List[(String, String)] =
+    List("crv" -> Json.str("Ed25519"), "kty" -> Json.str("OKP"), "x" -> Json.str(Base64Url.encode(x)))
+
+  /** An EC key's uncompressed point, `04 || x || y`, from its SubjectPublicKeyInfo. */
+  private[jose] def point(spki: SPKI): Array[Byte] = demand(kufuli.DER.spkiBits(spki.toSlice)).toArray
+  private[jose] def canonicalEc(crv: String, point: Array[Byte], fieldLength: Int): List[(String, String)] =
+    val x = point.slice(1, 1 + fieldLength)
+    val y = point.drop(1 + fieldLength)
     List(
       "crv" -> Json.str(crv),
       "kty" -> Json.str("EC"),
       "x" -> Json.str(Base64Url.encode(x)),
       "y" -> Json.str(Base64Url.encode(y))
     )
-  private[jose] def canonicalRsa(c: RSA.Components): List[(String, String)] =
-    List(
-      "e" -> Json.str(Base64Url.encode(Array.from(c.exponent.iterator))),
-      "kty" -> Json.str("RSA"),
-      "n" -> Json.str(Base64Url.encode(Array.from(c.modulus.iterator)))
-    )
+  // RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER } (RFC 8017 A.1.1), the
+  // subjectPublicKey of an RSA SubjectPublicKeyInfo.
+  private[jose] def canonicalRsa(spki: SPKI): List[(String, String)] =
+    val (n, e) = demand(kufuli.DER.parse(Slice.of(point(spki))) { r =>
+      val key = kufuli.DER.value(r, 0x30)
+      val ne = (kufuli.DER.value(key, 0x02).rest().toArray.dropWhile(_ == 0.toByte),
+                kufuli.DER.value(key, 0x02).rest().toArray.dropWhile(_ == 0.toByte)
+      )
+      key.end()
+      ne
+    })
+    List("e" -> Json.str(Base64Url.encode(e)), "kty" -> Json.str("RSA"), "n" -> Json.str(Base64Url.encode(n)))
 
   /** Publish an Ed25519 verification key (RFC 8037 OKP form). */
-  def of(kid: String, key: PublicKey[Ed25519])(using k: EdKeys): Eff[KeyNotExportable, JWK] =
-    key.raw.map(x => JWK(Some(kid), ImportedPublicKey.Ed(key), withKid(Some(kid), canonicalEd(x.bytes))))
+  def of(kid: String, key: PublicKey[Ed25519])(using k: RawKeys[Ed25519]): JWK =
+    JWK(Some(kid), ImportedPublicKey.Ed25519(key), withKid(Some(kid), canonicalEd(key.raw.toSlice.toArray)))
 
-  /** Publish an EC verification key; the curve name follows the spec (`P-256`/`P-384`/`P-521`). */
-  @targetName("ofEc")
-  def of[C <: EcCurve](kid: String, key: PublicKey[C])(using k: EcKeys[C], spec: EcSpec[C]): Eff[KeyNotExportable, JWK] =
-    val crv = spec.fieldLength match
-      case 32 => "P-256"
-      case 48 => "P-384"
-      case _  => "P-521"
-    val arm: PublicKey[C] => ImportedPublicKey = spec.fieldLength match
-      case 32 => c => ImportedPublicKey.EcP256(PublicKey.unsafe[P256](c.repr))
-      case 48 => c => ImportedPublicKey.EcP384(PublicKey.unsafe[P384](c.repr))
-      case _  => c => ImportedPublicKey.EcP521(PublicKey.unsafe[P521](c.repr))
-    key.sec1.map(s => JWK(Some(kid), arm(key), withKid(Some(kid), canonicalEc(crv, s.bytes, spec.fieldLength))))
+  /** Publish a P-256 verification key. */
+  @targetName("ofP256")
+  def of(kid: String, key: PublicKey[P256])(using k: Keys[P256]): JWK =
+    JWK(Some(kid), ImportedPublicKey.P256(key), withKid(Some(kid), canonicalEc("P-256", point(key.spki), 32)))
+
+  /** Publish a P-384 verification key. */
+  @targetName("ofP384")
+  def of(kid: String, key: PublicKey[P384])(using k: Keys[P384]): JWK =
+    JWK(Some(kid), ImportedPublicKey.P384(key), withKid(Some(kid), canonicalEc("P-384", point(key.spki), 48)))
+
+  /** Publish a P-521 verification key. */
+  @targetName("ofP521")
+  def of(kid: String, key: PublicKey[P521])(using k: Keys[P521]): JWK =
+    JWK(Some(kid), ImportedPublicKey.P521(key), withKid(Some(kid), canonicalEc("P-521", point(key.spki), 66)))
 
   /** Publish an RSA verification key (the JWK `n`/`e` pair). */
   @targetName("ofRsa")
-  def of(kid: String, key: PublicKey[RSA])(using k: RsaKeys): Eff[KeyNotExportable, JWK] =
-    key.components.map(c => JWK(Some(kid), ImportedPublicKey.Rsa(key), withKid(Some(kid), canonicalRsa(c))))
+  def of(kid: String, key: PublicKey[RSA])(using k: Keys[RSA]): JWK =
+    JWK(Some(kid), ImportedPublicKey.RSA(key), withKid(Some(kid), canonicalRsa(key.spki)))
 
   /** Parse a single JWK document - OKP/Ed25519, EC/P-256/P-384/P-521, RSA - through the lifecycle
     * imports, so the key is typed-validated rather than merely decoded.
     */
-  def parse(json: String)(using
-    ed: EdKeys,
-    p256: EcKeys[P256],
-    p384: EcKeys[P384],
-    p521: EcKeys[P521],
-    rsa: RsaKeys
-  ): Eff[Malformed | InvalidKey, JWK] =
+  def parse(json: String): Either[codec.Malformed | InvalidKey, JWK] =
     Json.parse(json) match
-      case None         => Eff.fail(Malformed)
+      case None         => Left(codec.Malformed("not a JSON object"))
       case Some(fields) =>
         def str(n: String) = fields.get(n) match
           case Some(JoseValue.Str(s)) => Some(s)
           case _                      => None
-        def b64(n: String): Either[Malformed | InvalidKey, Array[Byte]] =
-          str(n).toRight(Malformed).flatMap(t => Base64Url.decode(t).left.map(_ => Malformed))
+        def b64(n: String): Either[codec.Malformed | InvalidKey, Array[Byte]] =
+          str(n).toRight(codec.Malformed(s"no $n")).flatMap(t => Base64Url.decode(t))
         // RFC 7518 section 6.2.1.2/6.2.1.3: each coordinate is the full curve size, left-padded.
         // Without the check a short `x` and a long `y` reassemble into a point of the right total
         // length, so two documents name one key.
-        def point(fieldLength: Int): Either[Malformed | InvalidKey, Array[Byte]] =
+        def point(prefix: Array[Byte], fieldLength: Int): Either[codec.Malformed | InvalidKey, SPKI] =
           for
             x <- b64("x")
             y <- b64("y")
             _ <- Either.cond(x.length == fieldLength, (), InvalidKey.WrongLength(fieldLength, x.length))
             _ <- Either.cond(y.length == fieldLength, (), InvalidKey.WrongLength(fieldLength, y.length))
-          yield Array[Byte](4) ++ x ++ y
-        val kid = str("kid")
+          yield SPKI(Slice.of(prefix ++ Array[Byte](4) ++ x ++ y))
+        def key(spki: Either[codec.Malformed | InvalidKey, SPKI]): Either[codec.Malformed | InvalidKey, JWK] =
+          spki.flatMap(ImportedPublicKey.parse(ImportedPublicKey)(_)).map(k => JWK(str("kid"), k, json))
         (str("kty"), str("crv")) match
-          case (Some("OKP"), Some("Ed25519")) =>
-            Eff.from(b64("x")).flatMap(x => PublicKey.parse(Ed25519)(Raw(Slice.of(x))).map(k => JWK(kid, ImportedPublicKey.Ed(k), json)))
-          case (Some("EC"), Some("P-256")) =>
-            Eff
-              .from(point(P256.fieldLength))
-              .flatMap(pt => PublicKey.parse(P256)(SEC1(Slice.of(pt))).map(k => JWK(kid, ImportedPublicKey.EcP256(k), json)))
-          case (Some("EC"), Some("P-384")) =>
-            Eff
-              .from(point(P384.fieldLength))
-              .flatMap(pt => PublicKey.parse(P384)(SEC1(Slice.of(pt))).map(k => JWK(kid, ImportedPublicKey.EcP384(k), json)))
-          case (Some("EC"), Some("P-521")) =>
-            Eff
-              .from(point(P521.fieldLength))
-              .flatMap(pt => PublicKey.parse(P521)(SEC1(Slice.of(pt))).map(k => JWK(kid, ImportedPublicKey.EcP521(k), json)))
-          case (Some("RSA"), _) =>
-            Eff
-              .from(for n <- b64("n"); e <- b64("e") yield (n, e))
-              .flatMap((n, e) =>
-                PublicKey.of(RSA.Components(IArray.from(n), IArray.from(e))).map(k => JWK(kid, ImportedPublicKey.Rsa(k), json))
-              )
-          case _ => Eff.fail(InvalidKey.Unsupported)
+          case (Some("OKP"), Some("Ed25519")) => key(b64("x").map(x => SPKI(Slice.of(kufuli.DER.spkiOf(kufuli.DER.Alg.Ed25519, x)))))
+          case (Some("EC"), Some("P-256"))    => key(point(ecPrefix256, 32))
+          case (Some("EC"), Some("P-384"))    => key(point(ecPrefix384, 48))
+          case (Some("EC"), Some("P-521"))    => key(point(ecPrefix521, 66))
+          case (Some("RSA"), _)               =>
+            for
+              n <- b64("n")
+              e <- b64("e")
+              // RFC 7518 6.3.1.1: `n` and `e` take the minimum octets that carry them, so one key has one JWK.
+              _ <- Either.cond(n.headOption.forall(_ != 0) && e.headOption.forall(_ != 0), (), InvalidKey.Malformed)
+              k <- ImportedPublicKey.of(ImportedPublicKey)(RSA.Components(Slice.of(n), Slice.of(e)))
+            yield JWK(str("kid"), k, json)
+          case _ => Left(InvalidKey.Unsupported)
         end match
+  private def hex(s: String): Array[Byte] = codec.Hex.decode(s).fold(_ => Array.emptyByteArray, identity)
+  // A named-curve SubjectPublicKeyInfo up to its uncompressed point (RFC 5480).
+  private val ecPrefix256 = hex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+  private val ecPrefix384 = hex("3076301006072a8648ce3d020106052b81040022036200")
+  private val ecPrefix521 = hex("30819b301006072a8648ce3d020106052b8104002303818600")
 end JWK
 
 /** A key set for verification and publication: `find` for the verify path, `json` for the /jwks
@@ -869,36 +856,36 @@ object JwkSet:
   // OKP keys (RFC 7518 section 6.2.1.1, RFC 8037 section 2), so a member missing one is malformed,
   // not exotic. Skipping it would turn an operator's typo into a permanent UnknownKey and, for the
   // consumer that refetches on UnknownKey, into an unbounded refetch loop against the provider.
-  private def served(o: JoseValue.Obj): Either[Malformed, Boolean] =
+  private def served(o: JoseValue.Obj): Either[codec.Malformed, Boolean] =
     def str(n: String): Option[String] = o.fields.get(n) match
       case Some(JoseValue.Str(s)) => Some(s)
       case _                      => None
-    def curve(serves: String => Boolean): Either[Malformed, Boolean] = str("crv").toRight(Malformed).map(serves)
+    def curve(serves: String => Boolean): Either[codec.Malformed, Boolean] = str("crv").toRight(codec.Malformed("no crv")).map(serves)
     str("kty") match
-      case None        => Left(Malformed)
+      case None        => Left(codec.Malformed("no kty"))
       case Some("OKP") => curve(_ == "Ed25519")
       case Some("EC")  => curve(c => c == "P-256" || c == "P-384" || c == "P-521")
       case Some("RSA") => Right(true)
       case Some(_)     => Right(false)
 
-  def parse(json: String): Eff[Malformed | InvalidKey, JwkSet] =
+  def parse(json: String): Either[codec.Malformed | InvalidKey, JwkSet] =
     Json.parse(json) match
-      case None         => Eff.fail(Malformed)
+      case None         => Left(codec.Malformed("not a JSON object"))
       case Some(fields) =>
         fields.get("keys") match
           case Some(JoseValue.Arr(members)) =>
             members
-              .foldLeft(Eff.succeed(List.empty[JWK]): Eff[Malformed | InvalidKey, List[JWK]]) { (acc, m) =>
+              .foldLeft(Right(List.empty[JWK]): Either[codec.Malformed | InvalidKey, List[JWK]]) { (acc, m) =>
                 m match
                   case o: JoseValue.Obj =>
                     served(o) match
-                      case Left(e)      => acc.flatMap(_ => Eff.fail(e))
+                      case Left(e)      => acc.flatMap(_ => Left(e))
                       case Right(false) => acc
                       case Right(true)  => acc.flatMap(ks => JWK.parse(Json.value(o)).map(k => k :: ks))
-                  case _ => acc.flatMap(_ => Eff.fail(Malformed))
+                  case _ => acc.flatMap(_ => Left(codec.Malformed("a key set member is not an object")))
               }
               .map(ks => new JwkSet(ks.reverse))
-          case _ => Eff.fail(Malformed)
+          case _ => Left(codec.Malformed("no keys array"))
 
   extension (set: JwkSet)
     def find(kid: String): Option[JWK] = set.keys.find(_.kid.contains(kid))
@@ -910,30 +897,30 @@ end JwkSet
 private def canonJson(fields: List[(String, String)]): Slice[Read] =
   Slice.of(fields.map((k, v) => s"\"$k\":$v").mkString("{", ",", "}").getBytes("UTF-8"))
 extension (pub: PublicKey[Ed25519])
-  /** RFC 7638 JWK thumbprint (SHA-256 default). The explicit-spec overload admits Sha1 for
-    * x5t-class digests - the only position Sha1 is allowed.
+  /** RFC 7638 JWK thumbprint over SHA-256; the explicit-spec overload admits SHA-1 for x5t-class
+    * digests, the only position SHA-1 is allowed.
     */
   @targetName("thumbprintEd")
-  def thumbprint(using EdKeys, Hash[Sha256]): Eff[KeyNotExportable, Digest] = pub.thumbprint(Sha256)
+  def thumbprint(using RawKeys[Ed25519], Hashing[SHA256]): Digest[SHA256] = pub.thumbprint(SHA256)
   @targetName("thumbprintEdSpec")
-  def thumbprint[D <: HashAlgorithm](spec: HashSpec[D])(using k: EdKeys, h: Hash[D]): Eff[KeyNotExportable, Digest] =
-    pub.raw.flatMap(x => spec.digest(canonJson(JWK.canonicalEd(x.bytes))))
-extension [C <: EcCurve](pub: PublicKey[C])
+  def thumbprint[D <: HashAlgorithm](spec: HashSpec[D])(using k: RawKeys[Ed25519], h: Hashing[D]): Digest[D] =
+    spec.digest(canonJson(JWK.canonicalEd(pub.raw.toSlice.toArray)))
+extension [C <: Curve](pub: PublicKey[C])
   @targetName("thumbprintEc")
-  def thumbprint(using EcKeys[C], EcSpec[C], Hash[Sha256]): Eff[KeyNotExportable, Digest] = pub.thumbprint(Sha256)
+  def thumbprint(using Keys[C], CurveSpec[C], Hashing[SHA256]): Digest[SHA256] = pub.thumbprint(SHA256)
   @targetName("thumbprintEcSpec")
-  def thumbprint[D <: HashAlgorithm](hs: HashSpec[D])(using k: EcKeys[C], spec: EcSpec[C], h: Hash[D]): Eff[KeyNotExportable, Digest] =
+  def thumbprint[D <: HashAlgorithm](hs: HashSpec[D])(using k: Keys[C], spec: CurveSpec[C], h: Hashing[D]): Digest[D] =
     val crv = spec.fieldLength match
       case 32 => "P-256"
       case 48 => "P-384"
       case _  => "P-521"
-    pub.sec1.flatMap(s => hs.digest(canonJson(JWK.canonicalEc(crv, s.bytes, spec.fieldLength))))
+    hs.digest(canonJson(JWK.canonicalEc(crv, JWK.point(pub.spki), spec.fieldLength)))
 extension (pub: PublicKey[RSA])
   @targetName("thumbprintRsa")
-  def thumbprint(using RsaKeys, Hash[Sha256]): Eff[KeyNotExportable, Digest] = pub.thumbprint(Sha256)
+  def thumbprint(using Keys[RSA], Hashing[SHA256]): Digest[SHA256] = pub.thumbprint(SHA256)
   @targetName("thumbprintRsaSpec")
-  def thumbprint[D <: HashAlgorithm](spec: HashSpec[D])(using k: RsaKeys, h: Hash[D]): Eff[KeyNotExportable, Digest] =
-    pub.components.flatMap(c => spec.digest(canonJson(JWK.canonicalRsa(c))))
+  def thumbprint[D <: HashAlgorithm](spec: HashSpec[D])(using k: Keys[RSA], h: Hashing[D]): Digest[D] =
+    spec.digest(canonJson(JWK.canonicalRsa(pub.spki)))
 
 /** COSE_Key (RFC 9052/9053) import - the passkey-server key seam: WebAuthn credential public keys
   * arrive as COSE, not JWK. Parse yields the same import arms as SPKI/JWK; verification then uses
@@ -1032,17 +1019,20 @@ object CoseKey:
           .map((f, _) => f)
     }
 
-  def parse(cbor: Array[Byte])(using ed: EdKeys, p256: EcKeys[P256]): Eff[InvalidKey, ImportedPublicKey] =
+  private val p256Prefix = codec.Hex.decode("3059301306072a8648ce3d020106082a8648ce3d030107034200").fold(_ => Array.emptyByteArray, identity)
+
+  def parse(cbor: Array[Byte]): Either[InvalidKey, ImportedPublicKey] =
     readMap(cbor) match
-      case None    => Eff.fail(InvalidKey.Malformed)
+      case None    => Left(InvalidKey.Malformed)
       case Some(f) =>
-        // OKP(1)/Ed25519(6); EC2(2)/P-256(1) reassembled to an uncompressed SEC1 point. RFC 9053
-        // section 7.1.1 fixes each coordinate at the full curve size, so a short `x` padded by a
-        // long `y` must not reassemble into a point of the right total length.
-        if f.kty == 1 && f.crv == 6 then PublicKey.parse(Ed25519)(Raw(Slice.of(f.x))).map(ImportedPublicKey.Ed(_))
+        // OKP(1)/Ed25519(6); EC2(2)/P-256(1) reassembled to an uncompressed point. RFC 9053 section
+        // 7.1.1 fixes each coordinate at the full curve size, so a short `x` padded by a long `y` must
+        // not reassemble into a point of the right total length.
+        if f.kty == 1 && f.crv == 6 then
+          ImportedPublicKey.parse(ImportedPublicKey)(SPKI(Slice.of(kufuli.DER.spkiOf(kufuli.DER.Alg.Ed25519, f.x))))
         else if f.kty == 2 && f.crv == 1 then
-          if f.x.length != P256.fieldLength then Eff.fail(InvalidKey.WrongLength(P256.fieldLength, f.x.length))
-          else if f.y.length != P256.fieldLength then Eff.fail(InvalidKey.WrongLength(P256.fieldLength, f.y.length))
-          else PublicKey.parse(P256)(SEC1(Slice.of(Array[Byte](4) ++ f.x ++ f.y))).map(ImportedPublicKey.EcP256(_))
-        else Eff.fail(InvalidKey.Unsupported)
+          if f.x.length != P256.fieldLength then Left(InvalidKey.WrongLength(P256.fieldLength, f.x.length))
+          else if f.y.length != P256.fieldLength then Left(InvalidKey.WrongLength(P256.fieldLength, f.y.length))
+          else ImportedPublicKey.parse(ImportedPublicKey)(SPKI(Slice.of(p256Prefix ++ Array[Byte](4) ++ f.x ++ f.y)))
+        else Left(InvalidKey.Unsupported)
 end CoseKey

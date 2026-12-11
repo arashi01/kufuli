@@ -31,17 +31,9 @@ import boilerplate.effect.UEff
 
 import kufuli.*
 
-sealed abstract class PasswordError(message: String, cause: Option[Throwable]) extends TypedError(message, cause):
-  def this(message: String) = this(message, None)
-// Payload-free arms are a class plus a co-named object, and type positions name the CLASS: a union
-// of singleton types does not survive the TypeTest reification `either`/`catchAll` rely on, so the
-// FIRST arm of such a union raises a ClassCastException through every reifying observer. Re-tested
-// at each toolchain adoption, last at Scala 3.9.0-RC5 on JVM and Native: still broken. Drop the
-// class+object shape for plain case objects when the erasure defect is fixed.
-sealed abstract class InvalidParams private[password] () extends PasswordError("invalid Argon2 parameters")
-case object InvalidParams extends InvalidParams
-sealed abstract class MalformedHash private[password] () extends PasswordError("not a PHC argon2id string")
-case object MalformedHash extends MalformedHash
+sealed abstract class PasswordError(message: String) extends TypedError(message, None)
+case object InvalidParams extends PasswordError("invalid Argon2 parameters")
+case object MalformedHash extends PasswordError("not a PHC argon2id string")
 
 final case class Argon2Params private (memoryKib: Int, iterations: Int, parallelism: Int) derives CanEqual
 object Argon2Params:
@@ -60,7 +52,7 @@ object Argon2Params:
   private[password] val maximumIterations: Int = 1 << 16
 
   /** Params may come from configuration - data, so Either, not require. */
-  def of(memoryKib: Int, iterations: Int, parallelism: Int): Either[InvalidParams, Argon2Params] =
+  def of(memoryKib: Int, iterations: Int, parallelism: Int): Either[InvalidParams.type, Argon2Params] =
     if iterations >= 1 && iterations <= maximumIterations && parallelism >= 1 && parallelism <= 255 &&
       memoryKib >= 8 * parallelism && memoryKib <= maximumMemoryKib
     then Right(Argon2Params(memoryKib, iterations, parallelism))
@@ -82,11 +74,11 @@ object PasswordHash:
     * text genuinely comes from outside the deployment - an operator's argument, a tool's input -
     * this door is the deliberate act that says so.
     */
-  def parse(stored: String): Either[MalformedHash, PasswordHash] =
+  def parse(stored: String): Either[MalformedHash.type, PasswordHash] =
     Phc.parse(stored).map(_ => stored)
 
   extension (h: PasswordHash) def value: String = h
-  given CanEqual[PasswordHash, PasswordHash] = CanEqual.derived
+  given canEqual: CanEqual[PasswordHash, PasswordHash] = CanEqual.derived
 end PasswordHash
 
 enum PasswordCheck derives CanEqual:
@@ -116,11 +108,23 @@ object Argon2 extends Argon2Platform:
     * salt, params) triple names one key, so a restart re-derives the same key. Cost class: ms-class
     * by design (memory-hard); runs on the consumer's offload lane.
     */
-  def deriveKey[A <: SymmetricAlgorithm](passphrase: Slice[Read], salt: Slice[Read], params: Argon2Params, as: SymmetricSpec[A])(using
+  def deriveKey[A <: AeadAlgorithm](passphrase: Slice[Read], salt: Slice[Read], params: Argon2Params, as: AeadSpec[A])(using
+    Argon2
+  ): Eff[InvalidParams.type, SecretKey[A]] = derived(passphrase, salt, params, as.keyLength)
+  @targetName("deriveWrap")
+  def deriveKey[W <: WrapAlgorithm](passphrase: Slice[Read], salt: Slice[Read], params: Argon2Params, as: WrapSpec[W])(using
+    Argon2
+  ): Eff[InvalidParams.type, SecretKey[W]] = derived(passphrase, salt, params, as.keyLength)
+  @targetName("deriveMac")
+  def deriveKey[H <: HashAlgorithm](passphrase: Slice[Read], salt: Slice[Read], params: Argon2Params, as: MacSpec[H])(using
+    Argon2
+  ): Eff[InvalidParams.type, SecretKey[HMAC[H]]] = derived(passphrase, salt, params, as.hash.length)
+
+  private def derived[A <: SymmetricAlgorithm](passphrase: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int)(using
     a: Argon2
-  ): Eff[InvalidParams, SecretKey[A]] =
+  ): Eff[InvalidParams.type, SecretKey[A]] =
     if salt.length < Phc.minimumSaltBytes then Eff.fail(InvalidParams)
-    else a.hash(passphrase, salt, params, as.keyLength).map(SecretKey.unsafe[A](_))
+    else a.hash(passphrase, salt, params, length).map(SecretKey.adopt[A](_))
 end Argon2
 
 // PHC string codec (one audited site; providers are KAT-verified against it). PHC B64 is the
@@ -139,7 +143,7 @@ private[password] object Phc:
 
   // `split` drops trailing empty fields, so a column ending in `$` would otherwise read as the same
   // hash without it - one stored value with two spellings.
-  def parse(s: String): Either[MalformedHash, Parsed] =
+  def parse(s: String): Either[MalformedHash.type, Parsed] =
     if s.endsWith("$") then Left(MalformedHash)
     else
       s.split('$') match
@@ -185,8 +189,8 @@ end Phc
 extension (pw: Array[Byte])
   /** Hash under `params` with a fresh CSPRNG salt; the result is the PHC string for storage. */
   def hash(params: Argon2Params)(using a: Argon2, r: Random): UEff[PasswordHash] =
-    r.bytes(16).flatMap { s =>
-      val salt = s.toArray
+    Eff.suspend(Random.bytes(16)(using r)).flatMap { s =>
+      val salt = s.toSlice.toArray
       a.hash(Slice.of(pw), Slice.of(salt), params, Phc.tagBytes).map(h => PasswordHash.unsafe(Phc.emit(params, salt, h)))
     }
 
