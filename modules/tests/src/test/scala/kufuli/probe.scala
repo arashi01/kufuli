@@ -32,6 +32,10 @@ object Probe:
   /** X25519's low-order point 0 as an SPKI: the SPKI door must refuse it as the raw door does. */
   def zeroX25519Spki: SPKI = SPKI(Slice.of(DER.spkiOf(DER.Alg.X25519, new Array[Byte](32))))
 
+  // A curve point's SubjectPublicKeyInfo, around the point as written: a door's input built apart
+  // from kufuli's writer.
+  def curveSpki(spec: CurveSpec[?], point: Slice[Read]): SPKI = SPKI(Slice.of(DER.curveSpki(spec.oid, point)))
+
   /** An ML-DSA public key's SubjectPublicKeyInfo from its raw bytes, at security level 44, 65 or 87. */
   def mldsaSpki(level: Int, raw: Array[Byte]): Array[Byte] =
     val alg = level match
@@ -51,7 +55,7 @@ object Probe:
   /** The platform's KDF, recording the thread PBKDF2 runs on. */
   def recordingKdf(seen: AtomicReference[String]): KDF =
     val k = summon[KDF]
-    new KDF:
+    new RecordingKDF(k):
       private[kufuli] def extract(hash: HashSpec[? <: SHA2], salt: Slice[Read], ikm: Slice[Read]): Array[Byte] = k.extract(hash, salt, ikm)
       private[kufuli] def expand(hash: HashSpec[? <: SHA2], prk: Slice[Read], info: Slice[Read], length: Int): Array[Byte] =
         k.expand(hash, prk, info, length)

@@ -62,6 +62,23 @@ object PublicKey:
     def spki(using keys: Keys[A]): SPKI = SPKI.adopt(k.use(keys.spki))
     def raw(using r: RawKeys[A]): Raw = Raw.adopt(k.use(r.raw))
 
+  extension [C <: Curve](k: PublicKey[C])
+    // Not `raw(form)`: beside the generic `raw`, that overload makes a bare `raw` on a curve key a function (Scala
+    // 3.9.0).
+    /** Its SEC 1 point in the form named (2.3.3): `raw` is the uncompressed one, as every
+      * platform's SPKI carries it; the compressed one is what Bitcoin's keys use.
+      */
+    def point(form: PointForm)(using r: RawKeys[C]): Raw = form match
+      case PointForm.Uncompressed => k.raw
+      case PointForm.Compressed   =>
+        val u = k.raw.toSlice
+        val n = (u.length - 1) / 2
+        val out = new Array[Byte](1 + n)
+        out(0) = (2 | (u(u.length - 1) & 1)).toByte
+        val _ = u.slice(1, 1 + n).copyInto(Slice.of(out).drop(1))
+        Raw.adopt(out)
+  end extension
+
   extension (door: PublicKey.type)
     /** A SubjectPublicKeyInfo of a family the protocol fixes: the blob must name exactly that
       * family, and its key passes the family's raw-form check.

@@ -349,8 +349,11 @@ private[kufuli] object jca:
       try m.init(k)
       finally k.destroy()
       m
+    // kufuli's own copies of a secret - the input, each T block, each U - are wiped once read; the JCA's are its own.
     private[kufuli] def extract(hash: HashSpec[? <: SHA2], salt: Slice[Read], ikm: Slice[Read]): Array[Byte] =
-      keyed(hash, salt.toArray).doFinal(ikm.toArray).nn
+      val input = ikm.toArray
+      try keyed(hash, salt.toArray).doFinal(input).nn
+      finally Slice.of(input).wipe()
     // The two loops below run once per output block and once per iteration: PBKDF2's iteration count is
     // its cost, so the work stays in one Mac with no allocation per iteration.
     private[kufuli] def expand(hash: HashSpec[? <: SHA2], prk: Slice[Read], info: Slice[Read], length: Int): Array[Byte] =
@@ -362,9 +365,11 @@ private[kufuli] object jca:
         m.update(t)
         m.update(info.toArray)
         m.update((i + 1).toByte)
+        Slice.of(t).wipe()
         t = m.doFinal().nn
         System.arraycopy(t, 0, out, i * hash.length, math.min(hash.length, length - i * hash.length))
         i += 1
+      Slice.of(t).wipe()
       out
     end expand
     private[kufuli] def pbkdf2(
@@ -383,13 +388,17 @@ private[kufuli] object jca:
         val t = u.clone
         var i = 1 // scalafix:ok
         while i < iterations do // scalafix:ok
-          u = m.doFinal(u)
+          val next = m.doFinal(u).nn
+          Slice.of(u).wipe()
+          u = next
           var j = 0 // scalafix:ok
           while j < t.length do // scalafix:ok
             t(j) = (t(j) ^ u(j)).toByte
             j += 1
           i += 1
         System.arraycopy(t, 0, out, (block - 1) * hash.length, math.min(hash.length, length - (block - 1) * hash.length))
+        Slice.of(u).wipe()
+        Slice.of(t).wipe()
         block += 1
       end while // scalafix:ok DisableSyntax.while
       out
@@ -550,3 +559,6 @@ private[kufuli] trait BlocksPlatform:
 // The page sealer is C over aws-lc: Scala Native only.
 private[kufuli] trait PageSealerPlatform
 private[kufuli] trait PageSealerTransfer
+// Empty here: the effect tier runs work that holds a thread on cats-effect's blocking pool, over the direct form.
+private[kufuli] trait KeysOffload
+private[kufuli] trait KDFOffload

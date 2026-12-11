@@ -79,7 +79,7 @@ class HpkeReferenceSuite extends munit.FunSuite:
     val info = "kufuli reference".getBytes("UTF-8").nn
     val aad = "aad".getBytes("UTF-8").nn
     val message = "for one reader".getBytes("UTF-8").nn
-    def check[A <: AeadAlgorithm](id: Int, suite: HPKE.Suite[A])(using AEAD[A]): Unit =
+    def check[A <: AeadAlgorithm](id: Int, suite: HPKE.Suite[X25519, A])(using AEAD[A]): Unit =
       val box = HPKE.seal(suite, reader, boilerplate.Slice.of(info), boilerplate.Slice.of(aad), boilerplate.Slice.of(message))
       assert(opened(id, seed, box, info, aad).exists(_.sameElements(message)), s"suite $id")
       assert(opened(id, seed, box, "other".getBytes("UTF-8").nn, aad).isEmpty, s"suite $id under another info")

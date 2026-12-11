@@ -42,6 +42,28 @@ class RealVectorSuite extends munit.FunSuite:
     assertEquals(prk.use(s => hx(s.toArray)), "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
   }
 
+  test("PBKDF2-HMAC-SHA256 and PBKDF2-HMAC-SHA1 derive Wycheproof's octets (pbkdf2_hmacsha256 tcId 52, pbkdf2_hmacsha1 tcId 56)") {
+    import Vectors.*
+    assertEquals(hexOf(PBKDF2.derive(SHA256, hex(pbkdf2sha256_password), hex(pbkdf2sha256_salt), pbkdf2sha256_iterations, 32)),
+                 pbkdf2sha256_dk
+    )
+    assertEquals(hexOf(PBKDF2.derive(SHA1, hex(pbkdf2sha1_password), hex(pbkdf2sha1_salt), pbkdf2sha1_iterations, 32)), pbkdf2sha1_dk)
+  }
+
+  test("PBKDF2 to a key of an AEAD, an HMAC or a wrap spec is the key of the vector's octets") {
+    import Vectors.*
+    val aead = PBKDF2.derive(SHA256, hex(pbkdf2sha256_password), hex(pbkdf2sha256_salt), pbkdf2sha256_iterations, AES256GCM)
+    val reference = got(SecretKey.of(AES256GCM)(hex(pbkdf2sha256_dk)))
+    assertEquals(reference.open(aead.seal(bytes("m"), bytes("a")), bytes("a")).map(hexOf(_)), Right(hexOf(bytes("m"))))
+    val mac = PBKDF2.derive(SHA256, hex(pbkdf2sha256_password), hex(pbkdf2sha256_salt), pbkdf2sha256_iterations, HMAC(SHA256))
+    assertEquals(hexOf(mac.tag(bytes("m")).bytes.toSlice),
+                 hexOf(got(SecretKey.of(HMAC(SHA256))(hex(pbkdf2sha256_dk))).tag(bytes("m")).bytes.toSlice)
+    )
+    val kek = PBKDF2.derive(SHA256, hex(pbkdf2sha256_password), hex(pbkdf2sha256_salt), pbkdf2sha256_iterations, AES256KW)
+    val wrapped = got(kek.wrap(reference))
+    assertEquals(hexOf(wrapped.toSlice), hexOf(got(got(SecretKey.of(AES256KW)(hex(pbkdf2sha256_dk))).wrap(reference)).toSlice))
+  }
+
   test("PBKDF2-HMAC-SHA256 (RFC 7914 s11): password/salt/4096/32") {
     assertEquals(hx(PBKDF2.derive(SHA256, bytes("password"), bytes("salt"), 4096, 32).toArray),
                  "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"

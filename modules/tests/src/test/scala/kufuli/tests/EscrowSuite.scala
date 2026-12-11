@@ -33,10 +33,9 @@ class EscrowSuite extends munit.FunSuite:
   // Two keys are the same key when they seal one message under one nonce alike.
   private def sameKey(a: SecretKey[AES256GCM], b: SecretKey[AES256GCM]): Boolean =
     a.encrypt(nonce, bytes(""), bytes("root")).toSlice.contentEquals(b.encrypt(nonce, bytes(""), bytes("root")).toSlice)
-  private val label = bytes("kufuli escrow v1")
-  // The organisation's side: its share, sealed to its key under the escrow's label.
+  // The organisation's side: its share, opened with its key pair.
   private def organisationShare(record: Escrow.Record, organisation: KeyPair[X25519]): Slice[boilerplate.Write] =
-    got(HPKE.open(HPKE.Suite.X25519ChaCha20Poly1305, organisation, record.organisationShare, label, label))
+    got(Escrow.openShare(record, organisation))
 
   test("a root split between a keeper and an organisation is recovered from both shares") {
     val root = AES256GCM.generate()
@@ -68,5 +67,13 @@ class EscrowSuite extends munit.FunSuite:
     assert(sameKey(root, got(Escrow.recover(record, again, organisationShare(record, organisation), AES256GCM))))
     val other = got(Argon2.deriveKey(HMAC(SHA256))(bytes("correct horse battery stapler"), salt, params))
     assertEquals(Escrow.recover(record, other, organisationShare(record, organisation), AES256GCM).map(_ => ()), Left(AuthFailed))
+  }
+  test("a root split to a P-256 organisation key is recovered through its share, which no X25519 organisation key opens") {
+    val root = AES256GCM.generate()
+    val keeper = HMAC(SHA256).generate()
+    val organisation = KeyType.generate(P256)()
+    val record = Escrow.split(root, keeper, organisation.publicKey)
+    assert(sameKey(root, got(Escrow.openShare(record, organisation).flatMap(Escrow.recover(record, keeper, _, AES256GCM)))))
+    assert(Escrow.openShare(record, X25519.generate()).isLeft)
   }
 end EscrowSuite

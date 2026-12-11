@@ -94,6 +94,11 @@ end PrivateKey
 
 final case class KeyPair[A <: Algorithm](publicKey: PublicKey[A], privateKey: PrivateKey[A])
 
+object KeyPair:
+  // The pair a back end's generator made, held: the one adoption for the direct and effect tiers.
+  private[kufuli] def held[A <: Algorithm](handles: (PublicHandle, PrivateHandle)): KeyPair[A] =
+    KeyPair(Platform.holdPublic(handles(0)), Platform.holdPrivate(handles(1)))
+
 /** A prepared signer: many messages under one key and scheme. */
 final class Signer[A <: SignatureAlgorithm] private[kufuli] (key: PrivateKey[A], scheme: Scheme[A])(using s: Signing[A]):
   def sign(data: Slice[Read]): Signature[A] = key.sign(data, scheme)

@@ -106,11 +106,8 @@ object KeyType:
     /** A fresh key pair from the back end's generator. */
     def generate()(using keys: Keys[A], u: Unparameterised[A]): KeyPair[A] =
       val _ = u
-      val (pub, priv) = keys.generate(0)
-      KeyPair(Platform.holdPublic(pub), Platform.holdPrivate(priv))
+      KeyPair.held(keys.generate(0))
 end KeyType
-
-// ---- hashes -----------------------------------------------------------------------------------
 
 abstract class HashSpec[D <: HashAlgorithm] private[kufuli] (val length: Int, val name: String)
 object HashSpec:
@@ -142,8 +139,6 @@ case object Keccak256 extends HashSpec[Keccak256](32, "Keccak-256"), Keccak256
 
 /** The hashes a signature scheme, an HMAC in a recipe or a KDF may name. */
 type SHA2 = SHA256 | SHA384 | SHA512
-
-// ---- AEAD -------------------------------------------------------------------------------------
 
 /** Per-key AEAD usage limits, the forgery budget included (RFC 9001 6.6). */
 final case class AeadLimits private (encryptions: Long, bytes: Long, decryptFailures: Long) derives CanEqual
@@ -186,8 +181,6 @@ object AeadSpec:
   given aes256gcmsiv: AeadSpec[AES256GCMSIV] = AES256GCMSIV
 end AeadSpec
 
-// ---- MAC --------------------------------------------------------------------------------------
-
 /** HMAC (RFC 2104) over hash `H`. */
 sealed trait HMAC[H <: HashAlgorithm] extends MacAlgorithm
 final class MacSpec[H <: HashAlgorithm] private[kufuli] (val hash: HashSpec[H]):
@@ -204,8 +197,6 @@ object MacSpec:
 object HMAC:
   def apply[H <: HashAlgorithm](hash: HashSpec[H]): MacSpec[H] = new MacSpec(hash)
   given spec: [H <: HashAlgorithm] => (h: HashSpec[H]) => MacSpec[H] = new MacSpec(h)
-
-// ---- key wrap ---------------------------------------------------------------------------------
 
 sealed abstract class WrapSpec[W <: WrapAlgorithm](val keyLength: Int, val padded: Boolean)
 sealed trait AES128KW extends WrapAlgorithm
@@ -227,9 +218,14 @@ object WrapSpec:
   given aes256kw: WrapSpec[AES256KW] = AES256KW
   given aes128kw: WrapSpec[AES128KW] = AES128KW
 
-// ---- signatures and agreement -----------------------------------------------------------------
-
-sealed abstract class CurveSpec[C <: Curve](id: DER.Alg, val fieldLength: Int, val pairedHash: HashSpec[? <: SHA2]) extends KeyType[C](id)
+sealed abstract class CurveSpec[C <: Curve](id: DER.Alg, val fieldLength: Int, val pairedHash: HashSpec[? <: SHA2]) extends KeyType[C](id):
+  // SEC 1 2.3.3: a point is uncompressed (04, x, y) or compressed (02 or 03, then x), each coordinate the field's
+  // length. Any other octets - the point at infinity (00), the hybrid form (06, 07), another length - are no point, so
+  // `Malformed`; a point of the right form off the curve is the back end's refusal, `NotOnCurve`.
+  override private[kufuli] def rawCheck(raw: Slice[Read]): Either[InvalidKey, Unit] =
+    val uncompressed = raw.length == 1 + 2 * fieldLength && raw(0) == 4.toByte
+    val compressed = raw.length == 1 + fieldLength && (raw(0) == 2.toByte || raw(0) == 3.toByte)
+    if uncompressed || compressed then Right(()) else Left(InvalidKey.Malformed)
 sealed trait P256 extends Curve
 case object P256 extends CurveSpec[P256](DER.Alg.P256, 32, SHA256), P256
 sealed trait P384 extends Curve
@@ -309,9 +305,7 @@ case object RSA extends KeyType[RSA](DER.Alg.RSA), RSA:
 
   extension (r: RSA.type)
     /** A fresh RSA key pair of the named size: RSA's size is never a default. */
-    def generate(size: Size)(using keys: Keys[RSA]): KeyPair[RSA] =
-      val (pub, priv) = keys.generate(size.bits)
-      KeyPair(Platform.holdPublic(pub), Platform.holdPrivate(priv))
+    def generate(size: Size)(using keys: Keys[RSA]): KeyPair[RSA] = KeyPair.held(keys.generate(size.bits))
 end RSA
 
 /** ML-DSA (FIPS 204). */

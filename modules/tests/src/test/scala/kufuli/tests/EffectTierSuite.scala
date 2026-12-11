@@ -276,4 +276,38 @@ class EffectTierSuite extends munit.CatsEffectSuite:
       assertEquals(r.map(hexOf(_)), Right(hpke_pt))
       assertEquals(f.map(_ => ()), Left(unavailable))
   }
+  // A share opened by a holder recovers the root the record was split from: under an X25519 organisation key, and under
+  // a P-256 one, the family a holder's hardware agrees on.
+  private def escrowThroughHolder[K <: AgreementAlgorithm](
+    organisation: KeyPair[K])(using HPKE.Kem[K], Keys[K], RawKeys[K], Agreement[K]): IO[Boolean] =
+    for
+      root <- AES256GCM.generate().absolve
+      keeper <- HMAC(SHA256).generate().absolve
+      probe <- root.seal(bytes("unit data"), bytes("aad")).absolve
+      record <- Escrow.split(root, keeper, organisation.publicKey).absolve
+      share <- Escrow.openShare(record, kufuli.effect.HeldAgreement.local(organisation)).either.absolve
+    yield share
+      .flatMap(s => Escrow.recover(Escrow)(record, keeper, s, AES256GCM))
+      .flatMap(k => SecretKey.open(k)(probe, bytes("aad")))
+      .map(same(_, bytes("unit data"))) == Right(true)
+
+  test("an escrow share opened by a holder recovers the root, under an X25519 and under a P-256 organisation key") {
+    for
+      x25519 <- escrowThroughHolder(KeyType.generate(kufuli.X25519)())
+      p256 <- escrowThroughHolder(KeyType.generate(kufuli.P256)())
+    yield assertEquals((x25519, p256), (true, true))
+  }
+
+  // A back end refuses some of these itself, so the message is kufuli's: the check ran before any back end was reached.
+  test("PBKDF2 with no iterations, no length or more than 255 blocks is refused before any derivation, in each tier") {
+    val bounds = List((0, 32), (1, 0), (1, 255 * 32 + 1))
+    def refused(outcome: Either[Throwable, ?]): Boolean = outcome match
+      case Left(e: IllegalArgumentException) => e.getMessage == "requirement failed: PBKDF2 parameters"
+      case _                                 => false
+    val direct =
+      bounds.map((n, length) => refused(scala.util.Try(PBKDF2.direct.derive(PBKDF2)(SHA256, bytes("p"), bytes("salt"), n, length)).toEither))
+    bounds
+      .traverse((n, length) => PBKDF2.derive(SHA256, bytes("p"), bytes("salt"), n, length).absolve.attempt.map(refused))
+      .map(effect => assertEquals((direct, effect), (List(true, true, true), List(true, true, true))))
+  }
 end EffectTierSuite

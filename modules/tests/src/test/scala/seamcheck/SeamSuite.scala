@@ -82,7 +82,7 @@ class SeamSuite extends munit.FunSuite:
       import kufuli.password.*
       def f(a: Argon2) = a.hash(boilerplate.Slice.of(Array.emptyByteArray), boilerplate.Slice.of(new Array[Byte](16)), Argon2Params.default, 32)
     """),
-      "cannot be accessed"
+      "can only be accessed from package kufuli.password"
     )
     compiles(typeCheckErrors("""
       import kufuli.password.*

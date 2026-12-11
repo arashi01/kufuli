@@ -57,6 +57,37 @@ class PasswordTierSuite extends munit.CatsEffectSuite:
     end for
   }
 
+  test(
+    "each tier reads what the other wrote: an effect hash verifies directly and the reverse, and every effect form gives the direct result"
+  ) {
+    val cost = got(Argon2Params.of(Measure.Mebibyte(19), 2, 1))
+    val words = bytes("correct horse battery staple")
+    val salt = bytes("escrow salt, stored with the record")
+    val django = got(ImportedHash.parse("pbkdf2_sha256$600000$seasalt42$3vG9RU54E+2DrR6zGvo+tlqukUdyX/OQFDNj+NrxJyA="))
+    val bcrypt = got(ImportedHash.parse("$2a$06$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s."))
+    val direct = Password.hash(Password)(words, cost)
+    for
+      viaEffect <- Password.hash(words, cost)
+      directRead <- Password.verify(words, direct, cost)
+      wrong <- Password.verify(bytes("wrong"), direct, cost)
+      key <- Argon2.deriveKey(HMAC(SHA256))(words, salt, cost).either
+      short <- Argon2.deriveKey(HMAC(SHA256))(words, bytes("short"), cost).either
+      imported <- django.verify(words, Argon2Params.default).either
+      importedWrong <- django.verify(bytes("wrong"), Argon2Params.default).either
+      legacy <- bcrypt.verify(bytes(""), Argon2Params.default).either
+    yield
+      assertEquals(Password.verify(Password)(words, viaEffect, cost), PasswordCheck.Verified(None))
+      assertEquals((directRead, wrong), (PasswordCheck.Verified(None), PasswordCheck.Rejected))
+      val reference = got(Argon2.deriveKey(Argon2)(HMAC(SHA256))(words, salt, cost))
+      assertEquals(key.map(k => k.verify(bytes("m"), reference.tag(bytes("m")))), Right(Right(())))
+      assertEquals(short.map(_ => ()), Left(InvalidParams))
+      assertEquals((imported, importedWrong), (Right(PasswordCheck.Verified(Some(Argon2Params.default))), Right(PasswordCheck.Rejected)))
+      assertEquals(legacy,
+                   if TestPlatform.bcryptServed then Right(PasswordCheck.Verified(Some(Argon2Params.default))) else Left(UnsupportedHash)
+      )
+    end for
+  }
+
   test("deriveKey's effect form runs on the blocking pool") {
     TestPlatform.blockingPool.fold(IO.unit) { onBlockingPool =>
       val seen = AtomicReference[String]("")

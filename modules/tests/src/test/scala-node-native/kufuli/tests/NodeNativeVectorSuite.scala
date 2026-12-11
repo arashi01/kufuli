@@ -65,4 +65,12 @@ class NodeNativeVectorSuite extends munit.FunSuite:
     assertEquals(h.digest.hex, expected)
     h.close()
   }
+  test("RFC 7468 Figure 12's secp256k1 key: its point, uncompressed and compressed, reads back to the same key") {
+    val key = got(PrivateKey.parse(Secp256k1)(PKCS8(hex(Vectors.rfc7468_secp256k1_pkcs8)))).publicKey()
+    val uncompressed = key.raw
+    val compressed = key.point(PointForm.Compressed)
+    assertEquals((uncompressed.toSlice.length, compressed.toSlice.length), (65, 33))
+    assertEquals(PublicKey.parse(Secp256k1)(uncompressed).map(_.spki), Right(key.spki))
+    assertEquals(PublicKey.parse(Secp256k1)(compressed).map(_.spki), Right(key.spki))
+  }
 end NodeNativeVectorSuite

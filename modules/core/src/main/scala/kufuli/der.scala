@@ -160,6 +160,13 @@ private[kufuli] object DER:
       spki.slice(algId.start, algId.end).toArray
     }.toOption.map(algId => tlv(0x30, algId ++ tlv(0x03, Array[Byte](0) ++ point)))
 
+  // The SPKI of a curve's point (RFC 5480 2): id-ecPublicKey and the curve's OID, around the point
+  // as written.
+  def curveSpki(alg: Alg, point: Slice[Read]): Array[Byte] =
+    val (ec, curve) =
+      oids.collectFirst { case (a, o, Some(c)) if a == alg => (o, c) }.getOrElse(throw IllegalArgumentException("not a curve")) // scalafix:ok
+    tlv(0x30, tlv(0x30, tlv(0x06, ec) ++ tlv(0x06, curve)) ++ tlv(0x03, Array[Byte](0) ++ point.toArray))
+
   /** The SPKI of a family whose AlgorithmIdentifier has no parameters, around its raw public key. */
   def spkiOf(alg: Alg, raw: Array[Byte]): Array[Byte] =
     val oid = oids.collectFirst { case (a, o, None) if a == alg => o }.getOrElse(throw IllegalArgumentException("parameterised family")) // scalafix:ok

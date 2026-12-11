@@ -92,7 +92,9 @@ trait HeaderProtection[A <: AeadAlgorithm]:
 object HeaderProtection extends HeaderProtectionPlatform
 
 @implicitNotFound("key generation and encodings for ${A} are not provided by this kufuli back end")
-trait Keys[A <: Algorithm]:
+// `KeysOffload` and `KDFOffload` are each platform's: on Node they carry node:crypto's asynchronous forms, through which
+// the effect tier runs work that holds a thread; on the JVM and Native they are empty.
+trait Keys[A <: Algorithm] extends KeysOffload:
   /** `bits` is a modulus size for RSA and ignored elsewhere. */
   private[kufuli] def generate(bits: Int): (PublicHandle, PrivateHandle)
   private[kufuli] def publicOf(spki: Slice[Read]): Either[Refused.type, PublicHandle]
@@ -106,7 +108,16 @@ object Keys extends KeysPlatform
 trait RawKeys[A <: Algorithm]:
   private[kufuli] def publicRaw(raw: Slice[Read]): Either[Refused.type, PublicHandle]
   private[kufuli] def raw(key: PublicHandle): Array[Byte]
-object RawKeys extends RawKeysPlatform
+object RawKeys extends RawKeysPlatform:
+  /** A curve's raw public key is its SEC 1 point (2.3.3), read through the curve's
+    * SubjectPublicKeyInfo door so one rule holds at both - a compressed point expanded (2.3.4)
+    * where the back end reads only the uncompressed form - and written uncompressed, as every
+    * platform's SPKI is.
+    */
+  given curve: [C <: Curve] => (spec: CurveSpec[C], keys: Keys[C]) => RawKeys[C] = new RawKeys[C]:
+    private[kufuli] def publicRaw(raw: Slice[Read]): Either[Refused.type, PublicHandle] = keys.publicOf(Slice.of(DER.curveSpki(spec.oid, raw)))
+    private[kufuli] def raw(key: PublicHandle): Array[Byte] =
+      DER.spkiBits(Slice.of(keys.spki(key))).map(_.toArray).getOrElse(throw IllegalStateException("a back end's SPKI")) // scalafix:ok DisableSyntax.throw; the back end wrote it, so one that does not read is a defect
 
 /** The public key of a private key, where the back end derives it. */
 @implicitNotFound("deriving a public key from a private key of ${A} is not provided by this kufuli back end")
@@ -133,7 +144,7 @@ trait KEM[K <: KemAlgorithm]:
 object KEM extends KemPlatform
 
 @implicitNotFound("HKDF and PBKDF2 are not provided by this kufuli back end")
-trait KDF:
+trait KDF extends KDFOffload:
   private[kufuli] def extract(hash: HashSpec[? <: SHA2], salt: Slice[Read], ikm: Slice[Read]): Array[Byte]
   private[kufuli] def expand(hash: HashSpec[? <: SHA2], prk: Slice[Read], info: Slice[Read], length: Int): Array[Byte]
   private[kufuli] def pbkdf2(

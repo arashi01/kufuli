@@ -68,3 +68,6 @@ end Argon2Platform
 private[password] trait LegacyPlatform:
   given legacy: ImportedHash.Legacy = new ImportedHash.Legacy:
     private[password] def bcrypt(password: Slice[Read], stored: String): Option[Boolean] = None
+
+// Empty here: the effect tier runs Argon2 on cats-effect's blocking pool, over the direct form.
+private[password] trait Argon2Offload
