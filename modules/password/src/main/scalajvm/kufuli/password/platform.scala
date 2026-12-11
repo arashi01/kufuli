@@ -18,37 +18,42 @@
  * IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
-// JVM Argon2id provider (BouncyCastle). BouncyCastle is password-module + JVM-only; core never
-// depends on it. Argon2id is memory-hard (ms-class), so hashing runs on the blocking pool.
 package kufuli.password
 
 import boilerplate.Read
 import boilerplate.Slice
-import boilerplate.effect.Eff
-import boilerplate.effect.UEff
 import org.bouncycastle.crypto.generators.Argon2BytesGenerator
+import org.bouncycastle.crypto.generators.OpenBSDBCrypt
 import org.bouncycastle.crypto.params.Argon2Parameters
 
-private[kufuli] trait Argon2Platform:
+// The JDK has neither Argon2 nor bcrypt; BouncyCastle is this module's dependency alone, never core's.
+
+private[password] trait Argon2Platform:
   given argon2: Argon2 = new Argon2:
-    private[kufuli] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): UEff[Array[Byte]] =
-      Eff.suspendBlocking {
-        val p = new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
-          .withVersion(Argon2Parameters.ARGON2_VERSION_13)
-          .withIterations(params.iterations)
-          .withMemoryAsKB(params.memoryKib)
-          .withParallelism(params.parallelism)
-          .withSalt(salt.toArray)
-          .build()
-        val gen = new Argon2BytesGenerator
-        gen.init(p)
-        val out = new Array[Byte](length)
-        // The generator reads the copy synchronously and retains nothing, so the plaintext
-        // password copy is ours to erase - on the failing path too.
-        val pw = password.toArray
-        try
-          val _ = gen.generateBytes(pw, out)
-        finally Slice.of(pw).wipe()
-        out
-      }
+    private[password] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): Array[Byte] =
+      val p = new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+        .withVersion(Argon2Parameters.ARGON2_VERSION_13)
+        .withIterations(params.iterations)
+        .withMemoryAsKB(params.kib)
+        .withParallelism(params.parallelism)
+        .withSalt(salt.toArray)
+        .build()
+      val generator = new Argon2BytesGenerator
+      generator.init(p)
+      val out = new Array[Byte](length)
+      // The generator reads the copy and retains nothing, so the copy of the password is ours to erase.
+      val pw = password.toArray
+      try
+        val _ = generator.generateBytes(pw, out)
+      finally Slice.of(pw).wipe()
+      out
+    end hash
 end Argon2Platform
+
+private[password] trait LegacyPlatform:
+  given legacy: ImportedHash.Legacy = new ImportedHash.Legacy:
+    // OpenBSDBCrypt clones the password and clears its clone; the copy made here is erased the same way.
+    private[password] def bcrypt(password: Slice[Read], stored: String): Option[Boolean] =
+      val pw = password.toArray
+      try Some(OpenBSDBCrypt.checkPassword(stored, pw))
+      finally Slice.of(pw).wipe()

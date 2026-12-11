@@ -37,62 +37,6 @@ class JoseStrictnessSuite extends munit.CatsEffectSuite:
 
   private val now = 1_700_000_000L
 
-  // COSE_Key CBOR built by hand, so each row states exactly which encoding it asserts about.
-  private def bstr(b: Array[Byte]): Array[Byte] =
-    if b.length < 24 then Array((0x40 | b.length).toByte) ++ b else Array(0x58.toByte, b.length.toByte) ++ b
-  private def uint(n: Int): Array[Byte] = if n < 24 then Array(n.toByte) else Array(0x18.toByte, n.toByte)
-  private def nint(n: Int): Array[Byte] = Array((0x20 | (-1 - n)).toByte) // -1 encodes as 0x20
-  private def map(entries: Array[Byte]*): Array[Byte] =
-    Array((0xa0 | entries.length).toByte) ++ entries.foldLeft(Array.emptyByteArray)(_ ++ _)
-
-  private def okp(x: Array[Byte]): Array[Byte] =
-    map(uint(1) ++ uint(1), nint(-1) ++ uint(6), nint(-2) ++ bstr(x))
-  private def ec2(x: Array[Byte], y: Array[Byte]): Array[Byte] =
-    map(uint(1) ++ uint(2), nint(-1) ++ uint(1), nint(-2) ++ bstr(x), nint(-3) ++ bstr(y))
-
-  test("CoseKey imports the WebAuthn credential-key subset and refuses everything else") {
-    for
-      ed <- IO.delay(Ed25519.generate())
-      raw <- IO.delay(ed.publicKey.raw)
-      edCose <- IO.pure(CoseKey.parse(okp(raw.toSlice.toArray)))
-      _ <- check(edCose.exists { case ImportedPublicKey.Ed25519(_) => true; case _ => false }, s"OKP/Ed25519 imports, got $edCose")
-      p <- IO.delay(P256.generate())
-      sec1 <- IO.delay(kufuli.DER.spkiBits(p.publicKey.spki.toSlice).fold(_ => Array.emptyByteArray, _.toArray))
-      (x, y) = sec1.tail.splitAt(32)
-      ecCose <- IO.pure(CoseKey.parse(ec2(x, y)))
-      _ <- check(ecCose.exists { case ImportedPublicKey.P256(_) => true; case _ => false }, s"EC2/P-256 imports, got $ecCose")
-      unsupported <- IO.pure(CoseKey.parse(map(uint(1) ++ uint(3))))
-      _ <- check(unsupported == Left(InvalidKey.Unsupported), s"an RSA COSE key is unsupported, got $unsupported")
-    yield ()
-    end for
-  }
-
-  test("CoseKey: one credential key has exactly one COSE encoding") {
-    for
-      p <- IO.delay(P256.generate())
-      sec1 <- IO.delay(kufuli.DER.spkiBits(p.publicKey.spki.toSlice).fold(_ => Array.emptyByteArray, _.toArray))
-      (x, y) = sec1.tail.splitAt(32)
-      // A 64-bit label truncated to 32 bits would read 0xFFFFFFFF00000001 as 1, the `kty` label.
-      wide = Array(0xa1.toByte, 0x1b.toByte) ++ Array[Byte](-1, -1, -1, -1, 0, 0, 0, 1) ++ uint(1)
-      truncated <- IO.pure(CoseKey.parse(wide))
-      _ <- check(truncated == Left(InvalidKey.Malformed), s"a 64-bit label is not narrowed, got $truncated")
-      short <- IO.pure(CoseKey.parse(ec2(x.take(31), y)))
-      _ <- check(short.isLeft, s"a coordinate below the curve size is rejected, got $short")
-      long <- IO.pure(CoseKey.parse(ec2(x, y ++ Array[Byte](0))))
-      _ <- check(long.isLeft, s"a coordinate above the curve size is rejected, got $long")
-      trailing <- IO.pure(CoseKey.parse(ec2(x, y) ++ Array[Byte](0)))
-      _ <- check(trailing == Left(InvalidKey.Malformed), s"bytes after the map are rejected, got $trailing")
-      duplicate = Array(0xa4.toByte) ++ (uint(1) ++ uint(2)) ++ (uint(1) ++ uint(1)) ++
-                    (nint(-1) ++ uint(1)) ++ (nint(-2) ++ bstr(x))
-      dup <- IO.pure(CoseKey.parse(duplicate))
-      _ <- check(dup == Left(InvalidKey.Malformed), s"a repeated label is rejected, got $dup")
-      oversize = Array(0xa1.toByte) ++ nint(-2) ++ Array(0x5a.toByte) ++ Array[Byte](0, 0, 0, 4) ++ Array[Byte](1, 2, 3, 4)
-      over <- IO.pure(CoseKey.parse(oversize))
-      _ <- check(over.isLeft, s"a byte string whose declared length overflows is rejected, got $over")
-    yield ()
-    end for
-  }
-
   // A real 1024-bit key, so the private door is exercised through the backend that parses it rather
   // than through a synthetic encoding no provider would accept.
   private val weakRsaPkcs8 = codec.Base64

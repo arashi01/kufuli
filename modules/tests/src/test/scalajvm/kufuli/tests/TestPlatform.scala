@@ -27,3 +27,6 @@ object TestPlatform:
 
   /** The families kufuli knows that this back end does not serve. JCA serves no secp256k1. */
   val absentFamilies: Set[String] = Set("Secp256k1")
+
+  /** BouncyCastle serves bcrypt. */
+  val bcryptServed: Boolean = true

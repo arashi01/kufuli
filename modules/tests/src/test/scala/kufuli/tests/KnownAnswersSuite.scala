@@ -88,6 +88,19 @@ class KnownAnswersSuite extends munit.FunSuite:
     kat(P521, p521_spki, p521_msg, p521_sig)
   }
 
+  test("ECDSA on P-256, P-384 and P-521 signs to twice the curve's field length, and the signature verifies") {
+    def signs[C <: Curve](spec: CurveSpec[C], width: Int)(using Keys[C], Signing[C], Scheme.Default[C], KeyType.Unparameterised[C]): Unit =
+      val pair = spec.generate()
+      // A P-521 coordinate takes 66 octets at about half of its values, so eight signatures reach that length.
+      List.fill(8)(pair.privateKey.sign(bytes("m"))).foreach { sig =>
+        assertEquals(sig.bytes.toSlice.length, 2 * width)
+        assertEquals(pair.publicKey.verify(bytes("m"), sig), Right(()))
+      }
+    signs(P256, 32)
+    signs(P384, 48)
+    signs(P521, 66)
+  }
+
   test("AES-KWP and AES-KW wrap Wycheproof's keys to their vectors, and an unwrapped key wraps again to the same") {
     val kwp = got(SecretKey.of(AES256KWP)(hex(kwp_key)))
     assertEquals(kwp.wrap(got(SecretKey.of(AES256GCM)(hex(kwp_msg)))).map(w => hexOf(w.toSlice)), Right(kwp_wrapped))

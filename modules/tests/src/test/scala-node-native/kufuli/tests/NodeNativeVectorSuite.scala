@@ -47,6 +47,14 @@ class NodeNativeVectorSuite extends munit.FunSuite:
     assert(run > 100)
   }
 
+  test("ECDSA on secp256k1 signs to 64 octets, twice its field length, and the signature verifies") {
+    val pair = Secp256k1.generate()
+    List.fill(8)(pair.privateKey.sign(bytes("m"))).foreach { sig =>
+      assertEquals(sig.bytes.toSlice.length, 64)
+      assertEquals(pair.publicKey.verify(bytes("m"), sig), Right(()))
+    }
+  }
+
   // aws-lc crypto/digest_extra/digest_test.cc's Ethereum Keccak-256 of "abc".
   test("Keccak-256 of 'abc' is aws-lc's vector, one-shot and fed in parts") {
     val expected = "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"

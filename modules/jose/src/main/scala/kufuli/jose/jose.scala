@@ -43,6 +43,51 @@ import kufuli.*
 
 sealed abstract class JoseError(message: String) extends TypedError(message, None)
 
+/** Why a JWS, JWT or COSE message was refused; payload-free arms are plain case objects. */
+sealed abstract class Rejected(message: String) extends JoseError(message)
+object Rejected:
+  case object Malformed extends Rejected("not a JWS or COSE serialization")
+  case object BadSignature extends Rejected("signature verification failed")
+  case object UntrustedAlgorithm extends Rejected("algorithm not the verifier's")
+  case object UnknownKey extends Rejected("no key for the token's kid") // the JWKS refresh lever (INPUTS 3)
+  case object KeyAlgorithmMismatch extends Rejected("key does not match the token's algorithm")
+  case object KeyTooShort extends Rejected("HMAC key shorter than its hash (RFC 7518 3.2)")
+  case object Expired extends Rejected("token expired")
+  case object NotYetValid extends Rejected("token not yet valid")
+  case object MissingExpiry extends Rejected("token carries no expiry")
+  case object IssuerMismatch extends Rejected("issuer is not the policy's")
+  case object AudienceMismatch extends Rejected("audience does not name the policy's")
+  case object TypeMismatch extends Rejected("header typ is not the policy's")
+  case object UnsupportedCritical extends Rejected("unsupported critical header parameter")
+
+  /** An algorithm the verifier allowed that this platform does not serve (ES256K on the JDK). */
+  case object UnsupportedAlgorithm extends Rejected("algorithm not served on this platform")
+  case object BelowThreshold extends Rejected("fewer distinct keys signed than the role's threshold")
+  case object UnknownRole extends Rejected("the trusted root names no such role")
+  case object WrongRole extends Rejected("the metadata is another role's")
+  case object NotNext extends Rejected("a root rotation is not the trusted root's version plus one")
+  case object NotNewer extends Rejected("the metadata is not newer than the version installed")
+
+  /** A COSE_Sign carrying more signatures than its reader takes (`Update.maxSignatures` for a set
+    * or a root).
+    */
+  case object TooManySignatures extends Rejected("more signatures than the reader takes")
+
+  /** The set the consumer persisted as installed does not verify as it was admitted - not COSE_Sign
+    * or not metadata, another role's, or no signature verifying under a key a trusted root listed
+    * for the role: its version cannot bind, and the consumer, not kufuli, decides what a damaged
+    * store means. A key id the store damaged reads as its key, and a failing entry counts for
+    * nothing.
+    */
+  final case class InstalledInvalid(reason: Rejected) extends Rejected("the installed set is damaged: its version cannot bind")
+  given CanEqual[Rejected, Rejected] = CanEqual.derived
+end Rejected
+
+/** The space reserved for a claim signature is smaller than its structure (C2PA 2.4 10.4): reserve
+  * `needed` bytes.
+  */
+final case class ReservedTooSmall(needed: Int) extends JoseError(s"the reserved space is too small: reserve $needed bytes") derives CanEqual
+
 /** A JSON value carried in a JWT's custom claims, nesting included (DPoP's `cnf`). */
 sealed abstract class JoseValue derives CanEqual
 object JoseValue:
@@ -921,118 +966,3 @@ extension (pub: PublicKey[RSA])
   @targetName("thumbprintRsaSpec")
   def thumbprint[D <: HashAlgorithm](spec: HashSpec[D])(using k: Keys[RSA], h: Hashing[D]): Digest[D] =
     spec.digest(canonJson(JWK.canonicalRsa(pub.spki)))
-
-/** COSE_Key (RFC 9052/9053) import - the passkey-server key seam: WebAuthn credential public keys
-  * arrive as COSE, not JWK. Parse yields the same import arms as SPKI/JWK; verification then uses
-  * the ordinary ops. The WebAuthn ceremony (attestation formats, authenticator data, challenge
-  * binding) is out of scope - this is the key-import boundary. The supported subset is OKP/Ed25519
-  * and EC2/P-256, the WebAuthn credential-key algorithms.
-  */
-object CoseKey:
-  // Bounded CBOR reader over the COSE_Key map subset: an immutable cursor over the bytes, every
-  // read bounds-checked, only definite lengths accepted, unknown map entries skipped. `None` is a
-  // malformed encoding.
-  final private case class Cur(b: Array[Byte], pos: Int)
-  private def u8(c: Cur): Option[(Int, Cur)] =
-    if c.pos >= c.b.length then None else Some(((c.b(c.pos) & 0xff), Cur(c.b, c.pos + 1)))
-  // bounded to <= 8 bytes, so ordinary recursion (not tail-recursive through flatMap)
-  private def readN(c: Cur, n: Int, acc: Long): Option[(Long, Cur)] =
-    if n == 0 then Some((acc, c)) else u8(c).flatMap((v, c2) => readN(c2, n - 1, (acc << 8) | v.toLong))
-  private def head(c: Cur): Option[(Int, Long, Cur)] =
-    u8(c).flatMap { (ib, c2) =>
-      val arg = (ib & 0x1f) match
-        case n if n < 24 => Some((n.toLong, c2))
-        case 24          => readN(c2, 1, 0)
-        case 25          => readN(c2, 2, 0)
-        case 26          => readN(c2, 4, 0)
-        case 27          => readN(c2, 8, 0)
-        case _           => None
-      arg.map((a, c3) => (ib >>> 5, a, c3))
-    }
-  // A CBOR argument is 64-bit; narrowing it silently would map 2^32 onto an empty byte string and
-  // a label of 0xFFFFFFFF00000001 onto 1 (`kty`), which is a parser differential on credential keys.
-  private def int32(arg: Long): Option[Int] = if arg < 0L || arg > Int.MaxValue.toLong then None else Some(arg.toInt)
-
-  private def readInt(c: Cur): Option[(Int, Cur)] =
-    head(c).flatMap { (major, arg, c2) =>
-      major match
-        case 0 => int32(arg).map((_, c2))
-        case 1 => int32(arg).map(v => (-1 - v, c2))
-        case _ => None
-    }
-  private def readBytes(c: Cur): Option[(Array[Byte], Cur)] =
-    head(c).flatMap { (major, arg, c2) =>
-      int32(arg)
-        .filter(len => major == 2 && c2.pos + len <= c2.b.length && c2.pos + len >= c2.pos)
-        .map(len => (c2.b.slice(c2.pos, c2.pos + len), Cur(c2.b, c2.pos + len)))
-    }
-  // Skipping an unknown value recurses through nested arrays/maps; bound the nesting depth so a
-  // crafted deeply-nested COSE cannot exhaust the stack (`readMap` only reads a flat top-level map).
-  private inline val maxCborDepth = 64
-  private def skip(c: Cur, depth: Int): Option[Cur] =
-    if depth > maxCborDepth then None
-    else
-      head(c).flatMap { (major, arg, c2) =>
-        major match
-          case 0 | 1 | 7 => Some(c2)
-          case 2 | 3     =>
-            int32(arg).filter(len => c2.pos + len <= c2.b.length && c2.pos + len >= c2.pos).map(len => Cur(c2.b, c2.pos + len))
-          case 4 => int32(arg).flatMap(n => skipMany(c2, n.toLong, depth + 1))
-          case 5 => int32(arg).flatMap(n => skipMany(c2, 2L * n.toLong, depth + 1))
-          case _ => None
-      }
-  @tailrec private def skipMany(c: Cur, n: Long, depth: Int): Option[Cur] =
-    if n <= 0 then Some(c)
-    else
-      skip(c, depth) match
-        case Some(c2) => skipMany(c2, n - 1, depth)
-        case None     => None
-
-  final private case class Fields(kty: Int, crv: Int, x: Array[Byte], y: Array[Byte])
-  private def readMap(cbor: Array[Byte]): Option[Fields] =
-    head(Cur(cbor, 0)).flatMap { (major, count, c0) =>
-      if major != 5 then None
-      else
-        @tailrec def loop(c: Cur, i: Long, seen: Set[Int], acc: Fields): Option[(Fields, Cur)] =
-          if i >= count then Some((acc, c))
-          else
-            readInt(c) match
-              case None => None
-              // A repeated label leaves which occurrence wins to the reader, so one encoding names
-              // two keys depending on who parses it.
-              case Some((label, _)) if seen(label) => None
-              case Some((label, c1))               =>
-                val stepped = label match
-                  case 1  => readInt(c1).map((v, c2) => (acc.copy(kty = v), c2))
-                  case 3  => readInt(c1).map((_, c2) => (acc, c2))
-                  case -1 => readInt(c1).map((v, c2) => (acc.copy(crv = v), c2))
-                  case -2 => readBytes(c1).map((v, c2) => (acc.copy(x = v), c2))
-                  case -3 => readBytes(c1).map((v, c2) => (acc.copy(y = v), c2))
-                  case _  => skip(c1, 0).map(c2 => (acc, c2))
-                stepped match
-                  case Some((acc2, c2)) => loop(c2, i + 1, seen + label, acc2)
-                  case None             => None
-        loop(c0, 0, Set.empty, Fields(Int.MinValue, Int.MinValue, Array.emptyByteArray, Array.emptyByteArray))
-          // Bytes after the map would let one credential key be encoded many ways, and anything
-          // keyed on the encoded form stops identifying the key.
-          .filter((_, end) => end.pos == cbor.length)
-          .map((f, _) => f)
-    }
-
-  private val p256Prefix = codec.Hex.decode("3059301306072a8648ce3d020106082a8648ce3d030107034200").fold(_ => Array.emptyByteArray, identity)
-
-  def parse(cbor: Array[Byte]): Either[InvalidKey, ImportedPublicKey] =
-    readMap(cbor) match
-      case None    => Left(InvalidKey.Malformed)
-      case Some(f) =>
-        // OKP(1)/Ed25519(6); EC2(2)/P-256(1) reassembled to an uncompressed point. RFC 9053 section
-        // 7.1.1 fixes each coordinate at the full curve size, so a short `x` padded by a long `y` must
-        // not reassemble into a point of the right total length.
-        if f.kty == 1 && f.crv == 6 then
-          ImportedPublicKey.parse(ImportedPublicKey)(SPKI(Slice.of(kufuli.DER.spkiOf(kufuli.DER.Alg.Ed25519, f.x))))
-        else if f.kty == 2 && f.crv == 1 then
-          if f.x.length != P256.fieldLength then Left(InvalidKey.WrongLength(P256.fieldLength, f.x.length))
-          else if f.y.length != P256.fieldLength then Left(InvalidKey.WrongLength(P256.fieldLength, f.y.length))
-          else ImportedPublicKey.parse(ImportedPublicKey)(SPKI(Slice.of(p256Prefix ++ Array[Byte](4) ++ f.x ++ f.y)))
-        else Left(InvalidKey.Unsupported)
-end CoseKey

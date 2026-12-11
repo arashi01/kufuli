@@ -104,6 +104,6 @@ end HKDF
 object PBKDF2:
   extension (p: PBKDF2.type)
     /** Derived octets in a buffer the caller owns and wipes. */
-    def derive(hash: HashSpec[? <: SHA2], password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int)(using k: KDF): Slice[Write] =
+    def derive(hash: HashSpec[? <: SHA2 | SHA1], password: Slice[Read], salt: Slice[Read], iterations: Int, length: Int)(using k: KDF): Slice[Write] =
       require(iterations >= 1 && length > 0 && length <= 255 * hash.length, "PBKDF2 parameters")
       Slice.of(k.pbkdf2(hash, password, salt, iterations, length))

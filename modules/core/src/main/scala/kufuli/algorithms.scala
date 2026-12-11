@@ -356,6 +356,8 @@ object Scheme:
   final case class ECDSA[C <: Curve](hash: HashSpec[? <: SHA2]) extends Scheme[C]
   final case class RSAPSS(hash: HashSpec[? <: SHA2]) extends Scheme[RSA]
   final case class RSAPKCS1(hash: HashSpec[? <: SHA2]) extends Scheme[RSA]
+  // SHA-1 RSA, reached only as `interop.SHA1withRSA`: no recipe can name SHA-1.
+  private[kufuli] case object RSAPKCS1SHA1 extends Scheme[RSA]
 
   given canEqual: CanEqual[Scheme[?], Scheme[?]] = CanEqual.derived
 

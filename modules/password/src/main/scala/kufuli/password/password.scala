@@ -20,62 +20,98 @@
  */
 package kufuli.password
 
+import scala.annotation.internal.sharable
 import scala.annotation.targetName
 
 import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.TypedError
 import boilerplate.codec
-import boilerplate.effect.Eff
-import boilerplate.effect.UEff
+import boilerplate.codec.Base64Unpadded
+import world.quantity.Kind
+import world.quantity.Measure
+import world.quantity.Quantity
 
 import kufuli.*
 
 sealed abstract class PasswordError(message: String) extends TypedError(message, None)
-case object InvalidParams extends PasswordError("invalid Argon2 parameters")
-case object MalformedHash extends PasswordError("not a PHC argon2id string")
+case object InvalidParams extends PasswordError("Argon2 parameters out of bounds")
+case object MalformedHash extends PasswordError("not a stored hash kufuli reads")
+case object UnsupportedHash extends PasswordError("this stored hash's scheme has no back end here")
 
-final case class Argon2Params private (memoryKib: Int, iterations: Int, parallelism: Int) derives CanEqual
+/** Argon2 cost; `memory` reads back in kibibytes, the unit the primitive counts in. */
+final case class Argon2Params private (memory: Quantity[Kind.Data], iterations: Int, parallelism: Int) derives CanEqual
 object Argon2Params:
-  val interactive: Argon2Params = Argon2Params(19456, 2, 1) // OWASP interactive floor
-  val default: Argon2Params = Argon2Params(65536, 3, 4) // RFC 9106 second recommendation
-  val sensitive: Argon2Params = Argon2Params(2097152, 1, 4) // RFC 9106 first recommendation
+  // A world Quantity is immutable; the reentrancy check flags BigInt's lazily cached field, an idempotent write.
+  /** Above RFC 9106's 2 GiB first recommendation. */
+  @sharable val maximumMemory: Quantity[Kind.Data] = Measure.Gibibyte(4)
 
-  // RFC 9106 section 3.1 bounds m at 8*p to 2^32-1 KiB and t at 1 to 2^32-1, which are field widths
-  // rather than safety limits: at the top of either range one hash exhausts the host. The ceilings
-  // here are spec-relative. `m` is 2^22 KiB, exactly twice the FIRST RECOMMENDED option's 2^21
-  // (section 4), so no recommended configuration and no deliberate doubling of the hardest one is
-  // refused. `t` is 2^16, three orders above every recommendation (t=1 and t=3) and above the high-t
-  // trade a memory-constrained device makes; its job is to make a corrupted stored cost FAIL rather
-  // than occupy a blocking thread indefinitely.
-  private[password] val maximumMemoryKib: Int = 1 << 22
-  private[password] val maximumIterations: Int = 1 << 16
+  /** Two orders above the most passes any published default or guidance asks for (5), so a stored
+    * string cannot make one verification cost more.
+    */
+  val maximumIterations: Int = 1024
 
-  /** Params may come from configuration - data, so Either, not require. */
-  def of(memoryKib: Int, iterations: Int, parallelism: Int): Either[InvalidParams.type, Argon2Params] =
-    if iterations >= 1 && iterations <= maximumIterations && parallelism >= 1 && parallelism <= 255 &&
-      memoryKib >= 8 * parallelism && memoryKib <= maximumMemoryKib
-    then Right(Argon2Params(memoryKib, iterations, parallelism))
-    else Left(InvalidParams)
+  private val maximumKib: Long = maximumMemory.in(Measure.Kibibyte).amount.numerator.toLong
+
+  def of(memory: Quantity[Kind.Data], iterations: Int, parallelism: Int): Either[InvalidParams.type, Argon2Params] =
+    val kib = memory.in(Measure.Kibibyte)
+    kib.amount.whole
+      .filter(k => k >= BigInt(8L * parallelism) && k <= BigInt(maximumKib))
+      .filter(_ => iterations >= 1 && iterations <= maximumIterations && parallelism >= 1 && parallelism <= 255)
+      .map(_ => Argon2Params(kib, iterations, parallelism))
+      .toRight(InvalidParams)
+
+  /** RFC 9106's second recommendation: 64 MiB, 3 passes, 4 lanes. */
+  @sharable val default: Argon2Params = Argon2Params(Measure.Kibibyte(65536), 3, 4)
+
+  extension (p: Argon2Params) private[password] def kib: Int = p.memory.amount.numerator.toInt
 end Argon2Params
 
-/** A stored password hash in PHC string format; read stored columns with `parse`. */
+/** The back end's memory-hard primitive. */
+@annotation.implicitNotFound("Argon2 is not provided by this kufuli back end")
+trait Argon2:
+  // An RFC 9106 tag of one length is not a prefix of a longer one, so the length reaches the primitive.
+  private[password] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): Array[Byte]
+
+object Argon2 extends Argon2Platform:
+  private def derive[K](words: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int)(make: Slice[Read] => Either[InvalidKey, K])(
+    using a: Argon2): Either[InvalidParams.type, K] =
+    if salt.length < Phc.minimumSaltBytes then Left(InvalidParams)
+    else
+      val octets = a.hash(words, salt, params, length)
+      try Right(demand(make(Slice.of(octets))))
+      finally Slice.of(octets).wipe()
+
+  extension (door: Argon2.type)
+    /** A key from a person's words, of the spec's length: a passphrase-derived root, an escrow
+      * keeper's share. The salt is stored beside what the key protects, at least 8 bytes; the same
+      * words, salt and cost give the same key on every platform.
+      */
+    def deriveKey[A <: AeadAlgorithm](as: AeadSpec[A])(words: Slice[Read], salt: Slice[Read], params: Argon2Params)(using
+      Argon2): Either[InvalidParams.type, SecretKey[A]] =
+      derive(words, salt, params, as.keyLength)(SecretKey.of(as))
+    @targetName("deriveMacKey")
+    def deriveKey[H <: HashAlgorithm](as: MacSpec[H])(words: Slice[Read], salt: Slice[Read], params: Argon2Params)(using
+      Argon2): Either[InvalidParams.type, SecretKey[HMAC[H]]] =
+      derive(words, salt, params, as.hash.length)(SecretKey.of(as))
+    @targetName("deriveWrapKey")
+    def deriveKey[W <: WrapAlgorithm](as: WrapSpec[W])(words: Slice[Read], salt: Slice[Read], params: Argon2Params)(using
+      Argon2): Either[InvalidParams.type, SecretKey[W]] =
+      derive(words, salt, params, as.keyLength)(SecretKey.of(as))
+  end extension
+end Argon2
+
+/** A stored PHC string, `$argon2id$v=19$m=..,t=..,p=..$salt$hash`. */
 opaque type PasswordHash = String
 object PasswordHash:
-  private[password] def unsafe(s: String): PasswordHash = s
+  private[password] def adopt(s: String): PasswordHash = s
 
-  /** Read a stored PHC string (the argon2 `$argon2id$v=19$...` wire form). Corruption surfaces
-    * HERE, never inside `verify`.
-    *
-    * The cost parameters this text carries are the ones [[verify]] recomputes at, so whoever
-    * supplies the text chooses how much memory and time a verification spends. That is why kufuli
-    * ships NO `ValueCodec` for this type: a request binder would otherwise decode one from a path
-    * capture or a form field by type inference alone, and hand the choice to a caller. Where the
-    * text genuinely comes from outside the deployment - an operator's argument, a tool's input -
-    * this door is the deliberate act that says so.
+  /** Reads a stored column; corruption is refused here, never inside `verify`. The text names the
+    * cost `verify` recomputes at, so whoever supplies it chooses what a verification spends: no
+    * `ValueCodec` exists for this type, and this door is the deliberate act that takes such text
+    * from outside the deployment.
     */
-  def parse(stored: String): Either[MalformedHash.type, PasswordHash] =
-    Phc.parse(stored).map(_ => stored)
+  def parse(stored: String): Either[MalformedHash.type, PasswordHash] = Phc.read(stored).map(_ => stored)
 
   extension (h: PasswordHash) def value: String = h
   given canEqual: CanEqual[PasswordHash, PasswordHash] = CanEqual.derived
@@ -84,148 +120,118 @@ end PasswordHash
 enum PasswordCheck derives CanEqual:
   case Rejected
 
-  /** `rehash = Some(policy)` when the stored parameters are weaker than the current policy. */
+  /** `rehash` names the policy to store under when the stored hash is weaker than it, or not
+    * Argon2id.
+    */
   case Verified(rehash: Option[Argon2Params])
 
-/** The backend memory-hard primitive; everything else (PHC codec, salt generation, the verify
-  * decision, the one constant-time compare) is shared code above it.
-  */
-@annotation.implicitNotFound("Argon2id is not provided by this kufuli backend (JVM = BouncyCastle, Native = libargon2, Node >= 24.7; the browser ships no password module)")
-trait Argon2:
-  // `length` is the RFC 9106 tag length: an N-byte tag is NOT a prefix of a longer one, so the
-  // KDF door below cannot truncate - the primitive takes the length (every backend does: the
-  // BouncyCastle generator, libargon2 hashlen, node tagLength).
-  private[kufuli] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): UEff[Array[Byte]]
-
-// The provider is per-platform (JVM = BouncyCastle, Native = libargon2, Node >= 24.7) but its
-// presence is uniform across the module's platforms; the companion extends a per-platform trait
-// supplying the instance, exactly as the core operation families do.
-object Argon2 extends Argon2Platform:
-
-  /** Argon2id as a KDF (RFC 9106): derive a symmetric key of the spec's length from a passphrase
-    * and a STORED salt - the deployment-root path (a root KEK from an operator passphrase; the salt
-    * is configuration, eight bytes minimum per the argon2 floor). Deterministic: one (passphrase,
-    * salt, params) triple names one key, so a restart re-derives the same key. Cost class: ms-class
-    * by design (memory-hard); runs on the consumer's offload lane.
-    */
-  def deriveKey[A <: AeadAlgorithm](passphrase: Slice[Read], salt: Slice[Read], params: Argon2Params, as: AeadSpec[A])(using
-    Argon2
-  ): Eff[InvalidParams.type, SecretKey[A]] = derived(passphrase, salt, params, as.keyLength)
-  @targetName("deriveWrap")
-  def deriveKey[W <: WrapAlgorithm](passphrase: Slice[Read], salt: Slice[Read], params: Argon2Params, as: WrapSpec[W])(using
-    Argon2
-  ): Eff[InvalidParams.type, SecretKey[W]] = derived(passphrase, salt, params, as.keyLength)
-  @targetName("deriveMac")
-  def deriveKey[H <: HashAlgorithm](passphrase: Slice[Read], salt: Slice[Read], params: Argon2Params, as: MacSpec[H])(using
-    Argon2
-  ): Eff[InvalidParams.type, SecretKey[HMAC[H]]] = derived(passphrase, salt, params, as.hash.length)
-
-  private def derived[A <: SymmetricAlgorithm](passphrase: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int)(using
-    a: Argon2
-  ): Eff[InvalidParams.type, SecretKey[A]] =
-    if salt.length < Phc.minimumSaltBytes then Eff.fail(InvalidParams)
-    else a.hash(passphrase, salt, params, length).map(SecretKey.adopt[A](_))
-end Argon2
-
-// PHC string codec (one audited site; providers are KAT-verified against it). PHC B64 is the
-// STANDARD alphabet, unpadded.
+// One spelling per stored value: a column read two ways could be replayed past a check keyed on its text.
 private[password] object Phc:
-  // Argon2's own minimum (ARGON2_MIN_SALT_LENGTH): a shorter stored salt cannot have been produced
-  // by any conformant hasher, and accepting it would let a tampered column drive verification with
-  // a salt an attacker precomputed against.
-  private[password] val minimumSaltBytes: Int = 8
-
-  // Every provider here is driven at 32 bytes, so a column of another width could never match a
-  // recomputation: it is corruption, and corruption surfaces at parse.
-  private[password] val tagBytes: Int = 32
+  // libargon2's ARGON2_MIN_SALT_LENGTH: no conformant hasher wrote a shorter salt, so a column with one was tampered.
+  val minimumSaltBytes: Int = 8
+  // The tag is the comparison's whole strength: under 16 octets a guess matches too often.
+  val minimumTagBytes: Int = 16
 
   final case class Parsed(params: Argon2Params, salt: Array[Byte], hash: Array[Byte])
 
-  // `split` drops trailing empty fields, so a column ending in `$` would otherwise read as the same
-  // hash without it - one stored value with two spellings.
-  def parse(s: String): Either[MalformedHash.type, Parsed] =
+  // `split` drops trailing empty fields, so a column ending in `$` would otherwise read as the column without it.
+  def read(s: String): Either[MalformedHash.type, Parsed] =
     if s.endsWith("$") then Left(MalformedHash)
     else
       s.split('$') match
-        case Array("", "argon2id", "v=19", p, saltB64, hashB64) =>
+        case Array("", "argon2id", "v=19", cost, salt, hash) =>
           (for
-            params <- cost(p)
-            salt <- b64(saltB64).filter(_.length >= minimumSaltBytes)
-            hash <- b64(hashB64).filter(_.length == tagBytes)
-          yield Parsed(params, salt, hash)).toRight(MalformedHash)
+            params <- costOf(cost)
+            sb <- Base64Unpadded.decode(salt).toOption.filter(_.length >= minimumSaltBytes)
+            hb <- Base64Unpadded.decode(hash).toOption.filter(_.length >= minimumTagBytes)
+          yield Parsed(params, sb, hb)).toRight(MalformedHash)
         case _ => Left(MalformedHash)
 
-  // The three parameters in the order the Argon2 reference emits them. An unknown or reordered
-  // field would give one stored hash several spellings, and a repeated one leaves which occurrence
-  // governs the cost to whoever reads the column.
-  private def cost(text: String): Option[Argon2Params] =
+  // The three parameters in the order the reference emits them, each a canonical decimal.
+  private def costOf(text: String): Option[Argon2Params] =
     if text.endsWith(",") then None
     else
       text.split(',') match
-        case Array(s"m=$m", s"t=$t", s"p=$parallel") =>
+        case Array(s"m=$m", s"t=$t", s"p=$p") =>
           for
-            memory <- decimal(m)
-            iterations <- decimal(t)
-            lanes <- decimal(parallel)
-            params <- Argon2Params.of(memory, iterations, lanes).toOption
+            mm <- decimal(m)
+            tt <- decimal(t)
+            pp <- decimal(p)
+            params <- Argon2Params.of(Measure.Kibibyte(mm), tt, pp).toOption
           yield params
         case _ => None
 
-  // codec.ASCII.uint accepts leading zeros (fixed-width fields elsewhere need them); a PHC cost
-  // must have ONE spelling, so the canonical-form guard stays here.
-  private def decimal(text: String): Option[Int] =
-    if text.length > 1 && text.charAt(0) == '0' then None else codec.ASCII.uint(text)
-  def emit(params: Argon2Params, salt: Array[Byte], hash: Array[Byte]): String =
-    s"$$argon2id$$v=19$$m=${params.memoryKib},t=${params.iterations},p=${params.parallelism}$$${b64e(salt)}$$${b64e(hash)}"
-  // PHC B64 is the STANDARD alphabet, unpadded; boilerplate.codec ships no unpadded-standard
-  // variant, so this adapter pads/strips around the canonical-strict upstream Base64 ('=' in
-  // stored text is rejected before padding).
-  private def b64(s: String): Option[Array[Byte]] =
-    if s.contains('=') then None
-    else codec.Base64.decode(s + "=" * ((4 - s.length % 4) % 4)).toOption
-  private def b64e(b: Array[Byte]): String = codec.Base64.encode(b).takeWhile(_ != '=')
+  private def decimal(text: String): Option[Int] = if text.length > 1 && text.charAt(0) == '0' then None else codec.ASCII.uint(text)
+
+  def emit(p: Argon2Params, salt: Array[Byte], hash: Array[Byte]): String =
+    s"$$argon2id$$v=19$$m=${p.kib},t=${p.iterations},p=${p.parallelism}$$${Base64Unpadded.encode(salt)}$$${Base64Unpadded.encode(hash)}"
 end Phc
 
-extension (pw: Array[Byte])
-  /** Hash under `params` with a fresh CSPRNG salt; the result is the PHC string for storage. */
-  def hash(params: Argon2Params)(using a: Argon2, r: Random): UEff[PasswordHash] =
-    Eff.suspend(Random.bytes(16)(using r)).flatMap { s =>
-      val salt = s.toSlice.toArray
-      a.hash(Slice.of(pw), Slice.of(salt), params, Phc.tagBytes).map(h => PasswordHash.unsafe(Phc.emit(params, salt, h)))
-    }
+object Password:
+  extension (p: Password.type)
+    /** Argon2id under `params` with a fresh 16-byte salt and a 32-byte tag, as the PHC string to
+      * store.
+      */
+    def hash(password: Slice[Read], params: Argon2Params)(using a: Argon2, r: Random): PasswordHash =
+      val salt = Random.bytes(16).toSlice.toArray
+      PasswordHash.adopt(Phc.emit(params, salt, a.hash(password, Slice.of(salt), params, 32)))
 
-  /** Recompute against the stored salt/params and compare constant-time. `rehash` recommends the
-    * CURRENT policy when the stored parameters are weaker in any dimension.
+    /** Recomputes under the stored cost and compares in constant time. */
+    def verify(password: Slice[Read], stored: PasswordHash, policy: Argon2Params)(using a: Argon2): PasswordCheck =
+      // Every PasswordHash was read at its door, so a failure here is a broken invariant, raised.
+      val parsed = demand(Phc.read(stored.value))
+      val computed = a.hash(password, Slice.of(parsed.salt), parsed.params, parsed.hash.length)
+      if !Slice.of(computed).constantTimeEquals(Slice.of(parsed.hash)) then PasswordCheck.Rejected
+      else
+        val cost = parsed.params
+        val weaker = cost.kib < policy.kib || cost.iterations < policy.iterations || cost.parallelism < policy.parallelism
+        PasswordCheck.Verified(Option.when(weaker)(policy))
+  end extension
+end Password
+
+/** A hash imported from another system, verified once at login and then replaced: kufuli never
+  * writes one, and a value exists only through `parse`.
+  */
+sealed abstract class ImportedHash
+object ImportedHash:
+  // $2a$, $2b$, $2y$: Spring, Rails, Laravel, WordPress, Auth0.
+  final private case class BCrypt(stored: String) extends ImportedHash
+  // Django's `pbkdf2_sha256` and `pbkdf2_sha1`: the salt is the stored text's UTF-8, the digest the hash's length.
+  final private case class DjangoPBKDF2(hash: HashSpec[? <: SHA256 | SHA1], iterations: Int, salt: String, digest: Array[Byte])
+      extends ImportedHash
+
+  // OpenBSD's bcrypt takes a cost from 4 to 31. A compiled Pattern is immutable and safe across threads.
+  @sharable private val bcryptForm = """\$2[aby]\$(0[4-9]|[12][0-9]|3[01])\$[./A-Za-z0-9]{53}""".r
+
+  def parse(stored: String): Either[MalformedHash.type, ImportedHash] =
+    if bcryptForm.matches(stored) then Right(BCrypt(stored))
+    else
+      stored.split('$') match
+        case Array(alg @ ("pbkdf2_sha256" | "pbkdf2_sha1"), it, salt, b64) =>
+          val hash: HashSpec[? <: SHA256 | SHA1] = if alg == "pbkdf2_sha256" then SHA256 else SHA1
+          (for
+            n <- codec.ASCII.uint(it).filter(i => i >= 1 && i <= 10_000_000)
+            d <- codec.Base64.decode(b64).toOption.filter(_.length == hash.length)
+          yield DjangoPBKDF2(hash, n, salt, d)).toRight(MalformedHash)
+        case _ => Left(MalformedHash)
+
+  /** The imported schemes whose primitive no platform's cryptography has, on each platform: bcrypt
+    * through BouncyCastle on the JVM, absent elsewhere, where a bcrypt hash verifies as
+    * `UnsupportedHash`.
     */
-  def verify(against: PasswordHash, policy: Argon2Params)(using a: Argon2): UEff[PasswordCheck] =
-    Eff.defer {
-      // Every PasswordHash was parsed at its construction door, so a failure here is a broken
-      // invariant: it belongs raised as a defect, never returned as a rejection.
-      val p = demand(Phc.parse(against))
-      a.hash(Slice.of(pw), Slice.of(p.salt), p.params, Phc.tagBytes).map { computed =>
-        if !Slice.of(computed).constantTimeEquals(Slice.of(p.hash)) then PasswordCheck.Rejected
-        else
-          val weaker =
-            p.params.memoryKib < policy.memoryKib || p.params.iterations < policy.iterations ||
-              p.params.parallelism < policy.parallelism
-          PasswordCheck.Verified(Option.when(weaker)(policy))
-      }
-    }
-end extension
+  @annotation.implicitNotFound("imported-hash verification is not provided by this kufuli back end")
+  trait Legacy:
+    private[password] def bcrypt(password: Slice[Read], stored: String): Option[Boolean]
+  object Legacy extends LegacyPlatform
 
-// The String itself is immutable and beyond erasure, but the array decoded from it is kufuli's own
-// transient - the same class of copy every backend wipes, at the door the 99% case actually uses.
-private def utf8[A](pw: String)(f: Array[Byte] => UEff[A]): UEff[A] =
-  Eff.defer {
-    val bytes = pw.getBytes(java.nio.charset.StandardCharsets.UTF_8)
-    f(bytes).guarantee(Eff.suspend(Slice.of(bytes).wipe()))
-  }
-
-// The 99% case arrives as a String; the encoding is pinned (UTF-8, no normalisation - RFC 8265
-// OpaqueString is the caller's concern and is documented, not silently applied).
-extension (pw: String)
-  @targetName("hashString")
-  def hash(params: Argon2Params)(using Argon2, Random): UEff[PasswordHash] = utf8(pw)(_.hash(params))
-  @targetName("verifyString")
-  def verify(against: PasswordHash, policy: Argon2Params)(using Argon2): UEff[PasswordCheck] =
-    utf8(pw)(_.verify(against, policy))
+  extension (h: ImportedHash)
+    /** A match always recommends `policy`: an imported scheme is never kept. */
+    def verify(password: Slice[Read], policy: Argon2Params)(using l: Legacy, k: KDF): Either[UnsupportedHash.type, PasswordCheck] =
+      val matched: Option[Boolean] = h match
+        case BCrypt(stored)                      => l.bcrypt(password, stored)
+        case DjangoPBKDF2(hash, n, salt, digest) =>
+          val derived = PBKDF2.derive(hash, password, Slice.of(salt.getBytes("UTF-8").nn), n, digest.length)
+          try Some(derived.constantTimeEquals(Slice.of(digest)))
+          finally derived.wipe()
+      matched.toRight(UnsupportedHash).map(m => if m then PasswordCheck.Verified(Some(policy)) else PasswordCheck.Rejected)
+end ImportedHash

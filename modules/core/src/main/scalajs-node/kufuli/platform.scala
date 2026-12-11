@@ -226,8 +226,9 @@ private[kufuli] object node:
     case (k, _)               => (jsNull, k)
   }
   val rsaSigning: Signing[RSA] = signing {
-    case (k, Scheme.RSAPKCS1(h)) => (hashName(h), js.Dynamic.literal(key = k, padding = c.constants.RSA_PKCS1_PADDING))
-    case (k, Scheme.RSAPSS(h))   =>
+    case (k, Scheme.RSAPKCS1(h))  => (hashName(h), js.Dynamic.literal(key = k, padding = c.constants.RSA_PKCS1_PADDING))
+    case (k, Scheme.RSAPKCS1SHA1) => ("sha1", js.Dynamic.literal(key = k, padding = c.constants.RSA_PKCS1_PADDING))
+    case (k, Scheme.RSAPSS(h))    =>
       (hashName(h), js.Dynamic.literal(key = k, padding = c.constants.RSA_PKCS1_PSS_PADDING, saltLength = h.length))
     case (k, _) => (jsNull, k)
   }
@@ -280,11 +281,43 @@ private[kufuli] object node:
 
   val rsaCrypt: RSACrypt = new RSACrypt:
     private def options(key: js.Dynamic, scheme: RSAEncryption): js.Dynamic = scheme match
-      case OAEP(h) => js.Dynamic.literal(key = key, padding = c.constants.RSA_PKCS1_OAEP_PADDING, oaepHash = hashName(h))
+      case interop.PKCS1v15 => js.Dynamic.literal(key = key, padding = c.constants.RSA_PKCS1_PADDING)
+      case interop.OAEPSHA1 => js.Dynamic.literal(key = key, padding = c.constants.RSA_PKCS1_OAEP_PADDING, oaepHash = "sha1")
+      case OAEP(h)          => js.Dynamic.literal(key = key, padding = c.constants.RSA_PKCS1_OAEP_PADDING, oaepHash = hashName(h))
+      // Node takes one OAEP hash for the label and MGF1 alike, so it has no `SplitMGF1` and no call reaches here.
+      case OAEP.Split(_, _) => throw UnsupportedOperationException("OAEP with a separate MGF1 hash") // scalafix:ok DisableSyntax.throw; unreachable without SplitMGF1
     private[kufuli] def encrypt(key: PublicHandle, plaintext: Slice[Read], scheme: RSAEncryption): Array[Byte] =
       out(c.publicEncrypt(options(key, scheme), in(plaintext)))
     private[kufuli] def decrypt(key: PrivateHandle, ciphertext: Slice[Read], scheme: RSAEncryption): Option[Array[Byte]] =
       try Some(out(c.privateDecrypt(options(key, scheme), in(ciphertext))))
+      catch case _: js.JavaScriptException => None
+
+  // CFB is a stream mode in OpenSSL, so the PKCS#7 padding the JDK applies to CFB is applied here.
+  private def pad(data: Array[Byte]): Array[Byte] =
+    val n = 16 - data.length % 16
+    data ++ Array.fill(n)(n.toByte)
+  private def unpad(data: Array[Byte]): Option[Array[Byte]] =
+    data.lastOption
+      .map(_ & 0xff)
+      .filter(n => n >= 1 && n <= 16 && n <= data.length && data.takeRight(n).forall(_ == n.toByte))
+      .map(n => data.dropRight(n))
+  private def nodeName(name: String, keyLength: Int): (String, Boolean) = name match
+    case "AES/ECB/PKCS5Padding" => (s"aes-${keyLength * 8}-ecb", false)
+    case "AES/CBC/PKCS5Padding" => (s"aes-${keyLength * 8}-cbc", false)
+    case "AES/CFB/PKCS5Padding" => (s"aes-${keyLength * 8}-cfb", true)
+    case _                      => ("des-ede3", false)
+  val blocks: interop.Blocks = new interop.Blocks:
+    private[kufuli] def encrypt(name: String, key: SecretHandle, iv: Option[Slice[Read]], data: Slice[Read]): Array[Byte] =
+      val (n, manual) = nodeName(name, Platform.secretLength(key))
+      val cipher = c.createCipheriv(n, key, iv.fold[js.Any](jsNull)(in(_)))
+      val body = if manual then pad(data.toArray) else data.toArray
+      out(cipher.update(byteArray2Int8Array(body))) ++ out(cipher.`final`())
+    private[kufuli] def decrypt(name: String, key: SecretHandle, iv: Option[Slice[Read]], data: Slice[Read]): Option[Array[Byte]] =
+      val (n, manual) = nodeName(name, Platform.secretLength(key))
+      try
+        val d = c.createDecipheriv(n, key, iv.fold[js.Any](jsNull)(in(_)))
+        val plain = out(d.update(in(data))) ++ out(d.`final`())
+        if manual then unpad(plain) else Some(plain)
       catch case _: js.JavaScriptException => None
 
   // RFC 9001 5.4: AES-ECB of the sample, or OpenSSL's `chacha20`, whose 16-byte IV is exactly the sample - a 4-byte
@@ -401,6 +434,10 @@ private[kufuli] trait WrapPlatform:
   given aes128kw: Wrap[AES128KW] = node.wrap("id-aes128-wrap", "a6a6a6a6a6a6a6a6")
 private[kufuli] trait RSACryptPlatform:
   given rsaCrypt: RSACrypt = node.rsaCrypt
+// Absent: node:crypto's OAEP takes one hash for the label and MGF1 alike.
+private[kufuli] trait SplitMGF1Platform
+private[kufuli] trait BlocksPlatform:
+  given blocks: interop.Blocks = node.blocks
 // The page sealer is C over aws-lc: Scala Native only.
 private[kufuli] trait PageSealerPlatform
 private[kufuli] trait PageSealerTransfer

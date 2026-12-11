@@ -20,11 +20,24 @@
  */
 package kufuli.tests
 
+import scala.util.Try
+
+import boilerplate.Slice
+
 import kufuli.*
+import kufuli.testkit.DRBG
+import kufuli.tests.support.*
 import kufuli.tests.wycheproof.*
 
 /** XChaCha20-Poly1305, which aws-lc alone serves, against Wycheproof both ways. */
 class MisuseResistantSuite extends munit.FunSuite:
   test("XChaCha20-Poly1305 seals to and opens Wycheproof's vectors") {
     WycheproofRuns.sealsAndOpens(Xchacha20Poly1305TestJson.json, XChaCha20Poly1305)
+  }
+
+  test("a segment stream refuses an XChaCha20-Poly1305 key at the sealer and the opener: STREAM's nonce is 96 bits") {
+    given Random = DRBG(bytes("xchacha segments"))
+    val key = XChaCha20Poly1305.generate()
+    assert(Try(Segments.sealer(key, bytes("id"))).isFailure)
+    assert(Try(Segments.opener(key, Slice.of(new Array[Byte](Segments.headerLength)), bytes("id"))).isFailure)
   }

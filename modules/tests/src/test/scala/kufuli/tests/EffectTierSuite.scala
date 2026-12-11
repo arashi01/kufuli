@@ -151,6 +151,23 @@ class EffectTierSuite extends munit.CatsEffectSuite:
     tiered(typeCheckErrors("""import kufuli.*; import kufuli.effect.given; def f(r: Escrow.Record, h: SecretKey[HMAC[SHA256]]): Either[AuthFailed.type | InvalidKey, SecretKey[AES256GCM]] = Escrow.recover(r, h, bytes(""), AES256GCM)"""))
   }
 
+  test("a segment stream seals and opens through the effect tier's resources") {
+    given Random = kufuli.testkit.DRBG(bytes("effect segments"))
+    val key = got(SecretKey.of(SecretKey)(ChaCha20Poly1305)(boilerplate.Slice.of(new Array[Byte](32))))
+    val program: UEff[(String, Either[AuthFailed.type, Unit])] =
+      Segments.sealer(key, bytes("id")).use { w =>
+        val parts = List(w.seal(bytes("one"), last = false), w.seal(bytes("two"), last = true))
+        Segments.opener(key, w.header.toSlice, bytes("id")).use { r =>
+          Eff.succeed {
+            val text =
+              parts.zipWithIndex.map((p, i) => r.open(p.toSlice, last = i == 1).map(s => new String(s.toArray, "UTF-8")).getOrElse("?"))
+            (text.mkString(","), r.finish())
+          }
+        }
+      }
+    program.absolve.map(result => assertEquals(result, ("one,two", Right(()))))
+  }
+
   test("an effect program seals and opens, signs and verifies, and digests as the direct forms do") {
     val program: UEff[Unit] =
       for

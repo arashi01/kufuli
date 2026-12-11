@@ -25,8 +25,10 @@ import scala.scalanative.unsigned.*
 
 import boilerplate.Read
 import boilerplate.Slice
-import boilerplate.effect.UEff
-import cats.effect.IO
+
+import kufuli.awslc.ptr
+
+// libargon2 serves Argon2; aws-lc has no Argon2 and no bcrypt, so a bcrypt hash verifies as UnsupportedHash here.
 
 @extern
 private[password] object argon2ffi:
@@ -42,24 +44,27 @@ private[password] object argon2ffi:
     hashLen: CSize): CInt = extern
 end argon2ffi
 
-private[kufuli] trait Argon2Platform:
+private[password] trait Argon2Platform:
   given argon2: Argon2 = new Argon2:
-    private[kufuli] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): UEff[Array[Byte]] =
-      IO.blocking {
-        val out = new Array[Byte](length)
-        val rc = argon2ffi.argon2id_hash_raw(
-          params.iterations.toUInt,
-          params.memoryKib.toUInt,
-          params.parallelism.toUInt,
-          password.unsafePtr,
-          password.length.toCSize,
-          salt.unsafePtr,
-          salt.length.toCSize,
-          Slice.of(out).unsafePtr,
-          length.toCSize
-        )
-        // Inputs are validated before this call, so a non-zero return is an anomaly, raised.
-        if rc != 0 then throw new IllegalStateException("argon2id primitive failed unexpectedly") // scalafix:ok DisableSyntax.throw
-        out
-      }
+    private[password] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): Array[Byte] =
+      val out = new Array[Byte](length)
+      val rc = argon2ffi.argon2id_hash_raw(
+        params.iterations.toUInt,
+        params.kib.toUInt,
+        params.parallelism.toUInt,
+        ptr(password),
+        password.length.toCSize,
+        ptr(salt),
+        salt.length.toCSize,
+        out.at(0),
+        length.toCSize
+      )
+      // Every parameter was bounded before this call, so a refusal is an anomaly, raised.
+      if rc != 0 then throw IllegalStateException(s"argon2id_hash_raw refused bounded parameters: $rc") // scalafix:ok DisableSyntax.throw
+      out
+    end hash
 end Argon2Platform
+
+private[password] trait LegacyPlatform:
+  given legacy: ImportedHash.Legacy = new ImportedHash.Legacy:
+    private[password] def bcrypt(password: Slice[Read], stored: String): Option[Boolean] = None

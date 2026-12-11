@@ -29,3 +29,6 @@ object TestPlatform:
     * knows.
     */
   val absentFamilies: Set[String] = Set.empty[String]
+
+  /** aws-lc has no bcrypt. */
+  val bcryptServed: Boolean = false

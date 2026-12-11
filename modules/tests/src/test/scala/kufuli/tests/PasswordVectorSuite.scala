@@ -20,118 +20,127 @@
  */
 package kufuli.tests
 
+import scala.compiletime.testing.typeCheckErrors
 import scala.compiletime.testing.typeChecks
 
-import boilerplate.Slice
-import boilerplate.effect.*
-import cats.effect.IO
+import world.quantity.Measure
 
 import kufuli.*
 import kufuli.password.*
+import kufuli.testkit.DRBG
 import kufuli.tests.support.*
 
-class PasswordVectorSuite extends munit.CatsEffectSuite:
+class PasswordVectorSuite extends munit.FunSuite:
 
-  private def hex(b: Array[Byte]): String = b.map(x => f"${x & 0xff}%02x").mkString
+  // libargon2's own vector (src/test.c:233-236): t=2, m=64 MiB, p=1, "password", "somesalt".
+  private val reference = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc"
+  private val light = got(Argon2Params.of(Measure.Kibibyte(512), 1, 1))
+  // Django's strings, computed by Python's hashlib apart from kufuli.
+  private val djangoSha256 = "pbkdf2_sha256$600000$seasalt42$3vG9RU54E+2DrR6zGvo+tlqukUdyX/OQFDNj+NrxJyA="
+  private val djangoSha1 = "pbkdf2_sha1$4096$seasalt42$PnErcM0s760FJwgUeRAzzV6M67s="
+  // OpenBSD's bcrypt vector for the empty password.
+  private val bcrypt = "$2a$06$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s."
 
-  // The reference vector below, encoded to PHC on the JVM (BouncyCastle).
-  private val jvmProducedPhc =
-    "$argon2id$v=19$m=512,t=3,p=1$AgICAgICAgICAgICAgICAg$zJ3cVXILOjRG0mQdTE5AQYvj4vQBlDsS8e0/JD7VIXA"
-
-  test("Argon2id == OpenSSL 3.5 reference vector (pass=password, salt=16x02, m=512, t=3, p=1)") {
-    val a = summon[Argon2]
-    val params = Argon2Params.of(512, 3, 1).toOption.get
-    for
-      out <- a.hash(Slice.of("password".getBytes), Slice.of(Array.fill(16)(0x02.toByte)), params, 32).absolve
-      _ <- check(hex(out) == "cc9ddc55720b3a3446d2641d4c4e40418be3e2f401943b12f1ed3f243ed52170", "argon2id vector")
-    yield ()
+  test("libargon2's PHC vector verifies, below the default's cost, so the default is named for the rehash") {
+    assertEquals(Password.verify(bytes("password"), got(PasswordHash.parse(reference)), Argon2Params.default),
+                 PasswordCheck.Verified(Some(Argon2Params.default))
+    )
   }
 
-  test("password: Argon2id login flow (PHC parse, verify, policy rehash)") {
-    for
-      stored <- "correct horse".hash(Argon2Params.interactive).absolve
-      parsed = PasswordHash.parse(stored.value)
-      _ <- check(parsed.isRight, "PHC parses")
-      good <- "correct horse".verify(parsed.toOption.get, Argon2Params.interactive).absolve
-      _ <- check(good match
-                   case PasswordCheck.Verified(None) => true;
-                   case _                            => false
-                 ,
-                 "correct password, no rehash"
-           )
-      bad <- "wrong".verify(parsed.toOption.get, Argon2Params.interactive).absolve
-      _ <- check(bad == PasswordCheck.Rejected, "wrong password rejected")
-      rehash <- "correct horse".verify(parsed.toOption.get, Argon2Params.default).absolve
-      _ <- check(rehash match
-                   case PasswordCheck.Verified(Some(_)) => true;
-                   case _                               => false
-                 ,
-                 "stronger policy -> rehash"
-           )
-    yield ()
+  test("a wrong password against libargon2's vector is Rejected") {
+    assertEquals(Password.verify(bytes("passwore"), got(PasswordHash.parse(reference)), Argon2Params.default), PasswordCheck.Rejected)
   }
 
-  test("password: a JVM-produced PHC hash verifies on this backend (hash-on-JVM/verify-here)") {
-    val stored = PasswordHash.parse(jvmProducedPhc).toOption.get
-    val policy = Argon2Params.of(512, 3, 1).toOption.get
-    for
-      good <- "password".verify(stored, policy).absolve
-      _ <- check(good == PasswordCheck.Verified(None), "cross-backend verify")
-      bad <- "wrong".verify(stored, policy).absolve
-      _ <- check(bad == PasswordCheck.Rejected, "wrong password rejected cross-backend")
-    yield ()
+  test("a hash parses back equal and verifies under its own cost with no rehash, and a stronger policy is named") {
+    given Random = DRBG(bytes("password vector suite"))
+    val stored = Password.hash(bytes("hunter2"), light)
+    assertEquals(PasswordHash.parse(stored.value), Right(stored))
+    assertEquals(Password.verify(bytes("hunter2"), stored, light), PasswordCheck.Verified(None))
+    val stronger = got(Argon2Params.of(Measure.Kibibyte(512), 2, 1))
+    assertEquals(Password.verify(bytes("hunter2"), stored, stronger), PasswordCheck.Verified(Some(stronger)))
+    assertEquals(Password.verify(bytes("hunter3"), stored, light), PasswordCheck.Rejected)
   }
+
   test("a stored PHC column has exactly one spelling") {
-    val ok = jvmProducedPhc
-    assert(PasswordHash.parse(ok).isRight, "the canonical column parses")
-    assert(PasswordHash.parse(ok + "$").isLeft, "a trailing separator is not a second spelling of it")
-    assert(PasswordHash.parse(ok.replace("m=512,", "m=512,x=9,")).isLeft, "an unknown parameter is refused")
-    assert(PasswordHash.parse(ok.replace("m=512,", "m=512,m=8,")).isLeft, "a repeated one leaves the cost to the reader")
-    assert(PasswordHash.parse(ok.replace("m=512,t=3,p=1", "t=3,m=512,p=1")).isLeft, "and so does a reordered list")
-    assert(PasswordHash.parse(ok.replace("m=512", "m=0512")).isLeft, "a non-canonical decimal is refused")
-    assert(PasswordHash.parse(ok.dropRight(4)).isLeft, "a tag of another width could never match a recomputation")
-    assert(PasswordHash.parse(ok) == PasswordHash.parse(ok), "one column compares equal to itself")
+    assert(PasswordHash.parse(reference).isRight)
+    assert(PasswordHash.parse(reference + "$").isLeft, "a trailing separator")
+    assert(PasswordHash.parse(reference.replace("m=65536,", "m=65536,x=9,")).isLeft, "an unknown parameter")
+    assert(PasswordHash.parse(reference.replace("m=65536,", "m=65536,m=8,")).isLeft, "a repeated parameter")
+    assert(PasswordHash.parse(reference.replace("m=65536,t=2,p=1", "t=2,m=65536,p=1")).isLeft, "a reordered list")
+    assert(PasswordHash.parse(reference.replace("m=65536", "m=065536")).isLeft, "a non-canonical decimal")
+    assert(PasswordHash.parse(reference.replace("c29tZXNhbHQ", "c29tZXNhbHQ=")).isLeft, "a padded salt")
+    assert(PasswordHash.parse(reference.replace("c29tZXNhbHQ", "c29tZXNhbHR")).isLeft, "a salt with bits past its last octet")
   }
 
-  test("a stored PHC column with a salt no conformant hasher produces is refused at parse") {
-    val short = "$argon2id$v=19$m=512,t=3,p=1$AgICAgIC$zJ3cVXILOjRG0mQdTE5AQYvj4vQBlDsS8e0/JD7VIXA"
-    val floor = "$argon2id$v=19$m=512,t=3,p=1$AgICAgICAgI$zJ3cVXILOjRG0mQdTE5AQYvj4vQBlDsS8e0/JD7VIXA"
-    assert(PasswordHash.parse(short).isLeft, "a 6-byte salt is below Argon2's own minimum")
-    assert(PasswordHash.parse(floor).isRight, "an 8-byte salt is at the minimum and parses")
-    assert(PasswordHash.parse(jvmProducedPhc).isRight, "a 16-byte salt is unaffected")
+  test("a stored salt under libargon2's 8-byte floor and a tag under 16 octets are refused at parse") {
+    def withSalt(s: String) = reference.replace("c29tZXNhbHQ", s)
+    def withTag(t: String) = reference.replace("CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc", t)
+    assert(PasswordHash.parse(withSalt("c29tZXNhbA")).isLeft, "7 bytes")
+    assert(PasswordHash.parse(reference).isRight, "the reference's salt is 8 bytes")
+    assert(PasswordHash.parse(withTag("CTFhFdXPJO1aFaMaO6Mm")).isLeft, "15 bytes")
+    assert(PasswordHash.parse(withTag("CTFhFdXPJO1aFaMaO6Mm5Q")).isRight, "16 bytes")
   }
 
-  test("Argon2 parameters are validated at their edges, not merely at the presets") {
-    assert(Argon2Params.of(8, 1, 1).isRight, "memory at exactly 8x the lane count is the floor Argon2 states")
-    assert(Argon2Params.of(7, 1, 1).isLeft, "a kibibyte below it is refused")
-    assert(Argon2Params.of(2040, 1, 255).isRight, "255 lanes is the widest the format encodes")
-    assert(Argon2Params.of(2048, 1, 256).isLeft, "256 is one past it")
-    assert(Argon2Params.of(8, 0, 1).isLeft, "a pass count of zero hashes nothing")
-    assert(Argon2Params.of(8, 1, 0).isLeft, "and no lanes is not a configuration")
+  test("Argon2 parameters are refused past each edge and admitted at it") {
+    def of(kib: Int, t: Int, p: Int) = Argon2Params.of(Measure.Kibibyte(kib), t, p)
+    assert(of(8, 1, 1).isRight && of(7, 1, 1).isLeft, "memory floor of 8 KiB per lane")
+    assert(of(2040, 1, 255).isRight && of(2048, 1, 256).isLeft, "lanes up to 255")
+    assert(of(8, 0, 1).isLeft && of(8, 1, 0).isLeft, "no passes, no lanes")
+    assert(Argon2Params.of(Measure.Byte(8193), 1, 1).isLeft, "memory in whole kibibytes")
   }
 
-  test("the cost ceilings admit every RFC 9106 recommendation and refuse what would exhaust the host") {
-    // RFC 9106 section 3.1's m and t bounds are field widths, so a stored column or a configuration
-    // typo can name a cost no host can pay. The ceilings are spec-relative: 2^22 KiB is twice the
-    // FIRST RECOMMENDED option, so nothing recommended is refused.
-    assert(Argon2Params.of(2097152, 1, 4).isRight, "the FIRST RECOMMENDED option (t=1, p=4, m=2^21) is admitted")
-    assert(Argon2Params.of(65536, 3, 4).isRight, "and the SECOND (t=3, p=4, m=2^16)")
-    assert(Argon2Params.of(1048576, 1, 4).isRight, "and section 4's 1 GiB frontend example")
-    assert(Argon2Params.of(4194304, 1, 4).isRight, "the ceiling itself is a usable configuration")
-    assert(Argon2Params.of(4194305, 1, 4).isLeft, "a kibibyte past it is refused")
-    assert(Argon2Params.of(2147483647, 1, 4).isLeft, "and so is the 2 TiB the format's own field admits")
-    assert(Argon2Params.of(8, 65536, 1).isRight, "a memory-constrained device may still trade passes for memory")
-    assert(Argon2Params.of(8, 65537, 1).isLeft, "past the pass ceiling a corrupted column fails rather than hanging")
-    assert(Argon2Params.of(8, 2147483647, 1).isLeft, "as does the field's own maximum")
+  test("the cost ceilings are 4 GiB of memory and 1,024 passes") {
+    assert(Argon2Params.of(Measure.Gibibyte(4), 1, 4).isRight)
+    assert(Argon2Params.of(Measure.Kibibyte(4 * 1024 * 1024 + 1), 1, 4) == Left(InvalidParams))
+    assert(Argon2Params.of(Measure.Mebibyte(64), 1024, 1).isRight)
+    assert(Argon2Params.of(Measure.Mebibyte(64), 1025, 1) == Left(InvalidParams))
   }
 
-  test("no generic scalar binder can decode a stored hash, because its text chooses the verify cost") {
-    // A `ValueCodec` is upstream's seam for path captures, query values, header values, form fields,
-    // environment variables and arguments. A PHC string carries m, t and p, so an instance would let
-    // a request binder hand an attacker the cost of every recompute; the `parse` door is the
-    // deliberate act instead. The positive twin is a scalar whose decode cost is bounded by its own
-    // grammar, so this asserts the absence of ONE instance rather than of the machinery.
-    assert(!typeChecks("summon[boilerplate.ValueCodec[kufuli.password.PasswordHash]]"), "no PasswordHash ValueCodec exists")
-    assert(typeChecks("summon[boilerplate.ValueCodec[kufuli.x509.Hostname]]"), "while a bounded wire scalar still has one")
+  test("memory reads back in kibibytes, so one cost given in two units is one value") {
+    assertEquals(Argon2Params.of(Measure.Mebibyte(64), 3, 4), Argon2Params.of(Measure.Kibibyte(65536), 3, 4))
+    assertEquals(Argon2Params.of(Measure.Mebibyte(64), 3, 4), Right(Argon2Params.default))
+  }
+
+  test("no ValueCodec decodes a stored hash, since its text chooses what a verification costs") {
+    assert(!typeChecks("summon[boilerplate.ValueCodec[kufuli.password.PasswordHash]]"))
+    assert(typeChecks("summon[boilerplate.ValueCodec[kufuli.x509.Hostname]]"), "while a bounded wire scalar has one")
+  }
+
+  test("an imported Django hash verifies over core's PBKDF2 and names the policy, and refuses a wrong password") {
+    val sha256 = got(ImportedHash.parse(djangoSha256))
+    assertEquals(sha256.verify(bytes("correct horse battery staple"), light), Right(PasswordCheck.Verified(Some(light))))
+    assertEquals(sha256.verify(bytes("wrong"), light), Right(PasswordCheck.Rejected))
+    assertEquals(got(ImportedHash.parse(djangoSha1)).verify(bytes("correct horse battery staple"), light),
+                 Right(PasswordCheck.Verified(Some(light)))
+    )
+  }
+
+  test("a Django string whose digest is not its hash's length, or whose count is out of range, is MalformedHash") {
+    assertEquals(ImportedHash.parse(djangoSha256.replace("pbkdf2_sha256", "pbkdf2_sha1")), Left(MalformedHash))
+    assertEquals(ImportedHash.parse(djangoSha1.replace("pbkdf2_sha1", "pbkdf2_sha256")), Left(MalformedHash))
+    assertEquals(ImportedHash.parse(djangoSha1.replace("$4096$", "$0$")), Left(MalformedHash))
+    assertEquals(ImportedHash.parse(djangoSha1.replace("$4096$", "$10000001$")), Left(MalformedHash))
+    assertEquals(ImportedHash.parse(djangoSha1.replace("$4096$", "$+4096$")), Left(MalformedHash))
+  }
+
+  test("an imported bcrypt hash verifies where bcrypt is served, and is UnsupportedHash elsewhere") {
+    val imported = got(ImportedHash.parse(bcrypt))
+    if TestPlatform.bcryptServed then
+      assertEquals(imported.verify(bytes(""), light), Right(PasswordCheck.Verified(Some(light))))
+      assertEquals(imported.verify(bytes("x"), light), Right(PasswordCheck.Rejected))
+    else assertEquals(imported.verify(bytes(""), light), Left(UnsupportedHash))
+  }
+
+  test("a bcrypt cost outside 04 to 31 and a string of no known scheme are MalformedHash") {
+    assertEquals(ImportedHash.parse(bcrypt.replace("$06$", "$03$")), Left(MalformedHash))
+    assertEquals(ImportedHash.parse(bcrypt.replace("$06$", "$32$")), Left(MalformedHash))
+    assert(ImportedHash.parse(bcrypt.replace("$06$", "$04$")).isRight && ImportedHash.parse(bcrypt.replace("$06$", "$31$")).isRight)
+    assertEquals(ImportedHash.parse("$1$md5crypt$x"), Left(MalformedHash))
+  }
+
+  test("an imported hash exists only through parse") {
+    val refused = typeCheckErrors("""kufuli.password.ImportedHash.BCrypt("$2a$06$x")""")
+    assert(refused.exists(_.message.contains("cannot be accessed")), refused.map(_.message).mkString(" / "))
+    assert(typeChecks("""kufuli.password.ImportedHash.parse("$2a$06$x")"""))
   }
 end PasswordVectorSuite

@@ -58,4 +58,18 @@ class NodeSuite extends munit.FunSuite:
       def f(k: SecretKey[AES256GCMSIV], n: Nonce[AES256GCMSIV]) = k.encrypt(n, bytes(""), bytes(""))
     """))
   }
+
+  test("OAEP with a separate MGF1 hash is absent from Node, and OAEP over one hash is present") {
+    refused(
+      typeCheckErrors("""
+      import kufuli.*
+      def f(k: PublicKey[RSA]) = k.encrypt(kufuli.tests.support.bytes("x"), OAEP.Split(SHA256, SHA1))
+    """),
+      "separate MGF1"
+    )
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PublicKey[RSA]) = k.encrypt(kufuli.tests.support.bytes("x"), OAEP(SHA256))
+    """))
+  }
 end NodeSuite

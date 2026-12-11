@@ -80,13 +80,25 @@ class SeamSuite extends munit.FunSuite:
     refused(
       typeCheckErrors("""
       import kufuli.password.*
-      def f(a: Argon2) = a.hash(boilerplate.Slice.of(Array.emptyByteArray), boilerplate.Slice.of(new Array[Byte](16)), Argon2Params.interactive, 32)
+      def f(a: Argon2) = a.hash(boilerplate.Slice.of(Array.emptyByteArray), boilerplate.Slice.of(new Array[Byte](16)), Argon2Params.default, 32)
     """),
       "cannot be accessed"
     )
     compiles(typeCheckErrors("""
       import kufuli.password.*
-      def f(using Argon2, kufuli.Random) = "pw".hash(Argon2Params.interactive)
+      def f(using Argon2, kufuli.Random) = Password.hash(boilerplate.Slice.of(Array.emptyByteArray), Argon2Params.default)
+    """))
+  }
+
+  test("SHA-1 RSA is reached only through the interop tier") {
+    refused(
+      typeCheckErrors("""
+      val s = kufuli.Scheme.RSAPKCS1SHA1
+    """),
+      "cannot be accessed"
+    )
+    compiles(typeCheckErrors("""
+      val s = kufuli.interop.SHA1withRSA
     """))
   }
 end SeamSuite

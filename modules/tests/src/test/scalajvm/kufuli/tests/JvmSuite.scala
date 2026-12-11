@@ -143,4 +143,11 @@ class JvmSuite extends munit.FunSuite:
     record.close()
     assert(recordBytes < 2048, s"$recordBytes bytes per 64-byte record")
   }
+
+  test("OAEP over SHA-256 with MGF1 over SHA-1 opens what it seals, and is refused under plain OAEP over SHA-256") {
+    val pair = RSA.generate(RSA.bits(2048))
+    val ciphertext = pair.publicKey.encrypt(bytes("a submission key"), OAEP.Split(SHA256, SHA1))
+    assertEquals(pair.privateKey.decrypt(ciphertext.toSlice, OAEP.Split(SHA256, SHA1)).map(same(_, bytes("a submission key"))), Right(true))
+    assertEquals(pair.privateKey.decrypt(ciphertext.toSlice, OAEP(SHA256)).map(_ => ()), Left(AuthFailed))
+  }
 end JvmSuite
