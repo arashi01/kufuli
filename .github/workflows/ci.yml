@@ -21,6 +21,8 @@ concurrency:
 env:
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   JDK_CURRENT: 25
+  # Every row builds as the release does: the build reads this into its `optimisation` setting.
+  KUFULI_RELEASE_GATE: "true"
   SBT_OPTS: >-
     -Xmx10G
     -Xms6G

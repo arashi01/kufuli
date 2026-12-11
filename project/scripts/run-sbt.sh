@@ -40,7 +40,7 @@ docker_args=(
   -e "COURSIER_CACHE=$HOME/.cache/coursier"
   -e "SBT_LOCAL_CACHE=$HOME/.cache/sbt"
 )
-for env_var in TERM CI SBT_OPTS KUFULI_STATIC_LINK; do
+for env_var in TERM CI SBT_OPTS KUFULI_STATIC_LINK KUFULI_RELEASE_GATE; do
   if [[ -n "${!env_var:-}" ]]; then
     docker_args+=(-e "$env_var")
   fi

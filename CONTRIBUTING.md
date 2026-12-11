@@ -76,8 +76,7 @@ know before running it:
 - On Linux the gate links with `lld`, because GNU `ld` performs LTO only through `LLVMgold.so`,
   which ships apart from clang and is absent on an ordinary LLVM install.
 
-No release is cut on a verdict from `sbt suites` alone; CI runs the release form on the publish
-path.
+No release is cut on a verdict from `sbt suites` alone; CI runs the release form on every row.
 
 ## Vendor submodules
 
