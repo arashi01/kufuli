@@ -287,11 +287,11 @@ jobs:
           java-version: ${{ env.JDK_CURRENT }}
           check-latest: true
 
-      # setup-sbt unpacks sbt with unzip when its cache is cold, and this image has no unzip.
+      # setup-sbt unpacks sbt with unzip when its cache is cold, and Windows images have no unzip.
       - name: Provide unzip for setup-sbt
-        if: runner.arch == 'ARM64'
+        if: runner.os == 'Windows'
         shell: bash
-        run: command -v unzip >/dev/null || cygpath -w "${GITHUB_WORKSPACE}/project/scripts/windows-arm" >>"${GITHUB_PATH}"
+        run: command -v unzip >/dev/null || cygpath -w "${GITHUB_WORKSPACE}/project/scripts/windows" >>"${GITHUB_PATH}"
 
       - name: Set up sbt
         uses: sbt/setup-sbt@v1.5.6
