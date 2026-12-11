@@ -18,72 +18,118 @@
  * IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
-// The owned key-encoding format types. They live in their own compilation unit, apart from the
-// doors that consume them: co-located, same-file opaque transparency makes four aliases over one
-// representation indistinguishable and every parameter-type-selected overload becomes ambiguous.
 package kufuli
 
+import boilerplate.Bytes
 import boilerplate.Read
+import boilerplate.Secret
 import boilerplate.Slice
 
-// Each type OWNS its octets: construction copies in and `bytes` copies out, so the buffer behind
-// the value is kufuli's alone. That ownership is what lets the import doors borrow it - a document
-// that reaches a door as a view costs no allocation per import - and what lets `PKCS8`, the one
-// form carrying private-key material, erase itself in place.
+// The format is in the type, never the name: a door is `parse`, overloaded on the owned format type it
+// is handed. Construction is the caller's claim about bytes in hand, not a validation; the door parses.
 
-/** Bare key octets: an Ed25519/X25519 public key (RFC 8032/7748) or an ML-KEM encapsulation key
-  * (FIPS 203). Construction is the caller's claim about bytes in hand, not a validation - the
-  * import door parses.
-  */
-opaque type Raw = Array[Byte]
-
+/** Bare public-key octets (RFC 8032, RFC 7748, FIPS 203, FIPS 204). */
+opaque type Raw = Bytes
 object Raw:
-  def apply(bytes: IArray[Byte]): Raw = Array.from(bytes.iterator)
-  def apply(bytes: Slice[Read]): Raw = bytes.toArray
+  def apply(bytes: Slice[Read]): Raw = Bytes(bytes)
+  private[kufuli] def adopt(a: Array[Byte]): Raw = Bytes(a)
   extension (r: Raw)
-    def bytes: IArray[Byte] = IArray.from(r: Array[Byte])
-    private[kufuli] def slice: Slice[Read] = Slice.of(r)
+    def bytes: Bytes = r
+    def toSlice: Slice[Read] = Bytes.toSlice(r)
+  given canEqual: CanEqual[Raw, Raw] = CanEqual.derived
 
-/** A SEC 1 section 2.3.3 elliptic-curve point encoding. Construction is the caller's claim about
-  * bytes in hand, not a validation - the import door parses.
+/** A SubjectPublicKeyInfo (RFC 5280 4.1.2.7) DER document. Equal by content: two keys are the same
+  * key exactly when their SPKIs are.
   */
-opaque type SEC1 = Array[Byte]
-
-object SEC1:
-  def apply(bytes: IArray[Byte]): SEC1 = Array.from(bytes.iterator)
-  def apply(bytes: Slice[Read]): SEC1 = bytes.toArray
-  extension (p: SEC1)
-    def bytes: IArray[Byte] = IArray.from(p: Array[Byte])
-    private[kufuli] def slice: Slice[Read] = Slice.of(p)
-
-/** A SubjectPublicKeyInfo (RFC 5280 section 4.1.2.7) DER document. Construction is the caller's
-  * claim about bytes in hand, not a validation - the import door parses.
-  */
-opaque type SPKI = Array[Byte]
-
+opaque type SPKI = Bytes
 object SPKI:
-  def apply(bytes: IArray[Byte]): SPKI = Array.from(bytes.iterator)
-  def apply(bytes: Slice[Read]): SPKI = bytes.toArray
+  def apply(bytes: Slice[Read]): SPKI = Bytes(bytes)
+  private[kufuli] def adopt(a: Array[Byte]): SPKI = Bytes(a)
   extension (d: SPKI)
-    def bytes: IArray[Byte] = IArray.from(d: Array[Byte])
-    private[kufuli] def slice: Slice[Read] = Slice.of(d)
+    def bytes: Bytes = d
+    def toSlice: Slice[Read] = Bytes.toSlice(d)
+  given canEqual: CanEqual[SPKI, SPKI] = CanEqual.derived
 
-/** A PrivateKeyInfo (RFC 5958) DER document: plaintext private-key material, including an RSA key's
-  * `d`, `p` and `q`. Construction is the caller's claim about bytes in hand, not a validation - the
-  * import door parses.
-  */
-opaque type PKCS8 = Array[Byte]
-
+/** A PrivateKeyInfo (RFC 5958) DER document: plaintext private-key material, owned and erasable. */
+opaque type PKCS8 = Secret
 object PKCS8:
-  def apply(bytes: IArray[Byte]): PKCS8 = Array.from(bytes.iterator)
-  def apply(bytes: Slice[Read]): PKCS8 = bytes.toArray
+  def apply(bytes: Slice[Read]): PKCS8 = Secret.of(bytes)
+  private[kufuli] def adopt(a: Array[Byte]): PKCS8 = Secret.adopt(Slice.of(a))
   extension (d: PKCS8)
-    def bytes: IArray[Byte] = IArray.from(d: Array[Byte])
+    /** Borrows the document for `f`; the view is valid for that call. */
+    def use[B](f: Slice[Read] => B): B = Secret.use(d)(f)
 
-    /** Erases the document in place, once it has been imported or written out. The value owns its
-      * octets, so this is the whole of what kufuli holds; a copy taken through [[bytes]], and the
-      * text of any PEM encoding, are the caller's to erase in turn.
+    /** Erases the document once it is imported or written out. */
+    def wipe(): Unit = Secret.destroy(d)()
+
+/** A public key whose family the encoding names: the configuration, JWKS and certificate paths. One
+  * arm per family kufuli knows and no KEM arm. An arm whose family this platform lacks is
+  * `InvalidKey.Unsupported` at the door: the family is data here, so its absence is a refusal of a
+  * well-formed input rather than a compile error.
+  */
+enum ImportedPublicKey:
+  case Ed25519(key: PublicKey[kufuli.Ed25519])
+  case X25519(key: PublicKey[kufuli.X25519])
+  case P256(key: PublicKey[kufuli.P256])
+  case P384(key: PublicKey[kufuli.P384])
+  case P521(key: PublicKey[kufuli.P521])
+  case Secp256k1(key: PublicKey[kufuli.Secp256k1])
+  case MLDSA44(key: PublicKey[kufuli.MLDSA44])
+  case MLDSA65(key: PublicKey[kufuli.MLDSA65])
+  case MLDSA87(key: PublicKey[kufuli.MLDSA87])
+  case RSA(key: PublicKey[kufuli.RSA])
+
+object ImportedPublicKey:
+  private[kufuli] def arm(alg: DER.Alg, h: PublicHandle): Option[ImportedPublicKey] = alg match
+    case DER.Alg.Ed25519                      => Some(Ed25519(Platform.holdPublic(h)))
+    case DER.Alg.X25519                       => Some(X25519(Platform.holdPublic(h)))
+    case DER.Alg.P256                         => Some(P256(Platform.holdPublic(h)))
+    case DER.Alg.P384                         => Some(P384(Platform.holdPublic(h)))
+    case DER.Alg.P521                         => Some(P521(Platform.holdPublic(h)))
+    case DER.Alg.Secp256k1                    => Some(Secp256k1(Platform.holdPublic(h)))
+    case DER.Alg.MLDSA44                      => Some(MLDSA44(Platform.holdPublic(h)))
+    case DER.Alg.MLDSA65                      => Some(MLDSA65(Platform.holdPublic(h)))
+    case DER.Alg.MLDSA87                      => Some(MLDSA87(Platform.holdPublic(h)))
+    case DER.Alg.RSA                          => Some(RSA(Platform.holdPublic(h)))
+    case DER.Alg.MLKEM768 | DER.Alg.MLKEM1024 => None
+
+  extension (k: ImportedPublicKey)
+    /** The key's SubjectPublicKeyInfo, through the platform's own table for its family. */
+    def spki: SPKI =
+      def of[A <: Algorithm](key: PublicKey[A], alg: DER.Alg): SPKI =
+        SPKI.adopt(key.use(h => demand(Platform.catalog(alg).toRight(())).spki(h)))
+      k match
+        case Ed25519(key)   => of(key, DER.Alg.Ed25519)
+        case X25519(key)    => of(key, DER.Alg.X25519)
+        case P256(key)      => of(key, DER.Alg.P256)
+        case P384(key)      => of(key, DER.Alg.P384)
+        case P521(key)      => of(key, DER.Alg.P521)
+        case Secp256k1(key) => of(key, DER.Alg.Secp256k1)
+        case MLDSA44(key)   => of(key, DER.Alg.MLDSA44)
+        case MLDSA65(key)   => of(key, DER.Alg.MLDSA65)
+        case MLDSA87(key)   => of(key, DER.Alg.MLDSA87)
+        case RSA(key)       => of(key, DER.Alg.RSA)
+  end extension
+
+  extension (door: ImportedPublicKey.type)
+    /** An RSA key from its components (a JWK's or a COSE key's `n` and `e`), the 2048-bit floor
+      * applied.
       */
-    def wipe(): Unit = Slice.of(d).wipe()
-    private[kufuli] def slice: Slice[Read] = Slice.of(d)
-end PKCS8
+    def of(components: kufuli.RSA.Components): Either[InvalidKey, ImportedPublicKey] =
+      kufuli.RSA.spkiOf(components).flatMap(spki => ImportedPublicKey.parse(ImportedPublicKey)(SPKI(Slice.of(spki))))
+
+    /** A SubjectPublicKeyInfo of a family the blob names, held to the family's raw-form check, as
+      * the family's own door holds it.
+      */
+    def parse(der: SPKI): Either[InvalidKey, ImportedPublicKey] =
+      for
+        alg <- DER.peekSpki(der.toSlice)
+        // Refused before a back end makes a key object kufuli would not hold.
+        _ <- if alg == DER.Alg.MLKEM768 || alg == DER.Alg.MLKEM1024 then Left(InvalidKey.Unsupported) else Right(())
+        keys <- Platform.catalog(alg).toRight(InvalidKey.Unsupported)
+        _ <- DER.spkiBits(der.toSlice).flatMap(KeyType.of(alg).rawCheck)
+        h <- keys.publicOf(der.toSlice).left.map(_ => DER.refusal(alg))
+        found <- arm(alg, h).toRight(InvalidKey.Unsupported)
+      yield found
+  end extension
+end ImportedPublicKey

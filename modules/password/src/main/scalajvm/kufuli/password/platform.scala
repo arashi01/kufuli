@@ -30,7 +30,7 @@ import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.params.Argon2Parameters
 
 private[kufuli] trait Argon2Platform:
-  given Argon2 = new Argon2:
+  given argon2: Argon2 = new Argon2:
     private[kufuli] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): UEff[Array[Byte]] =
       Eff.suspendBlocking {
         val p = new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)

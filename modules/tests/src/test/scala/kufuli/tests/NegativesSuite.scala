@@ -20,97 +20,188 @@
  */
 package kufuli.tests
 
-import scala.compiletime.testing.typeChecks
+import scala.compiletime.testing.Error
+import scala.compiletime.testing.typeCheckErrors
 
-import kufuli.*
+import kufuli.tests.support.*
 
-// The opaque tags are abstract here, so these compile-time rejections hold on every unit
-// independent of instance presence.
+/** Compile-time facts, each asserted on its diagnostic and paired with a control that compiles, so
+  * a refusal for an unrelated reason cannot pass.
+  */
 class NegativesSuite extends munit.FunSuite:
-  def aeadKey: SecretKey[AesGcm256] = ???
-  def aeadKey128: SecretKey[AesGcm128] = ???
-  def hmacKey: SecretKey[HmacSha256] = ???
-  def macRing: Keyring[HmacSha256] = ???
-  def xPriv: PrivateKey[X25519] = ???
-  def edPriv: PrivateKey[Ed25519] = ???
-  def edPub: PublicKey[Ed25519] = ???
-  def p256Priv: PrivateKey[P256] = ???
-  def p384Pub: PublicKey[P384] = ???
-  def ecPub: PublicKey[P256] = ???
-  def rsaPriv: PrivateKey[RSA] = ???
-  def box128: SealedBox[AesGcm128] = ???
-  def p256Sig: Signature[P256] = ???
-  def macTag: Signature[HmacSha256] = ???
-  def kemPriv: PrivateKey[MlKem768] = ???
-  def kemPub: PublicKey[MlKem768] = ???
 
-  // Every negative below rejects for a REASON, and a rename would make it reject for another one.
-  // These are the paired positives: each names the same member on the type that is entitled to it,
-  // so a suite that still passes after `sign`, `seal`, `agree`, `open`, `verify`, `encapsulate` or
-  // `raw` moved or vanished is a suite this test fails first.
-  test("the operations the negatives are about all exist on the types entitled to them") {
-    assert(typeChecks("edPriv.sign(boilerplate.Slice.empty)"), "a signing key signs")
-    assert(typeChecks("hmacKey.sign(boilerplate.Slice.empty)"), "and so does a MAC key")
-    assert(typeChecks("rsaPriv.sign(boilerplate.Slice.empty, RsaPss(Sha256))"), "RSA signs under a named padding")
-    assert(typeChecks("p256Priv.sign(boilerplate.Slice.empty, Sha384)"), "and an EC key under an explicit Sha2")
-    assert(typeChecks("aeadKey.seal(boilerplate.Slice.empty)"), "an AEAD key seals")
-    assert(typeChecks("def r: Keyring[AesGcm256] = ???; r.seal(boilerplate.Slice.empty)"), "and so does an AEAD keyring")
+  private def refused(errors: List[Error], expect: String)(using munit.Location): Unit =
     assert(
-      typeChecks("def c: Cipher[AesGcm256] = ???; c.encrypt(boilerplate.Slice.empty, boilerplate.Slice.empty, boilerplate.Slice.empty, boilerplate.Slice.empty)"),
-      "record encrypt exists on the Cipher handle"
+      errors.exists(_.message.contains(expect)),
+      s"expected a diagnostic containing '$expect', got: ${errors.map(_.message.linesIterator.mkString(" / "))}"
     )
-    assert(typeChecks("xPriv.agree(??? : PublicKey[X25519])"), "X25519 agrees with its own family")
-    assert(typeChecks("p256Priv.agree(ecPub)"), "and a P-256 key with a P-256 peer")
-    assert(typeChecks("def b: SealedBox[AesGcm256] = ???; aeadKey.open(b)"), "a box of the key's own algorithm opens")
-    assert(typeChecks("def s: Signature[Ed25519] = ???; edPub.verify(boilerplate.Slice.empty, s)"), "a public key verifies its own family")
-    // `ecPub.encapsulate` has no universal positive twin: the browser artifact provides no KEM
-    // instance at all, so `kemPub.encapsulate` would not compile there. The KAT tier pairs it on
-    // the rows that do provide one.
-    assert(typeChecks("edPub.raw"), "an asymmetric public key exports raw")
-    assert(typeChecks("def k: SecretKey[AesGcm256] = aeadKey"), "and a key of matching tag assigns")
+  private def compiles(errors: List[Error])(using munit.Location): Unit =
+    assert(errors.isEmpty, s"expected a clean compile, got: ${errors.map(_.message.linesIterator.mkString(" / "))}")
+
+  test("a MAC tag cannot be compared with ==, and signatures can") {
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(a: Tag[HMAC[SHA256]], b: Tag[HMAC[SHA256]]): Boolean = a == b
+    """),
+            "cannot be compared"
+    )
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      def f(a: Signature[Ed25519], b: Signature[Ed25519]): Boolean = a == b
+    """))
   }
 
-  test("19 structural misuse patterns rejected at compile time") {
-    assert(!typeChecks("aeadKey.sign(boilerplate.Slice.empty)"), "an AEAD key must not sign")
-    assert(
-      !typeChecks("aeadKey.encrypt(boilerplate.Slice.empty, boilerplate.Slice.empty, boilerplate.Slice.empty, boilerplate.Slice.empty)"),
-      "record encrypt lives on the Cipher handle, never on the key"
+  test("an RSA signature names its scheme, and an RSA key its size") {
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PrivateKey[RSA]) = k.sign(bytes("x"))
+    """),
+            "Default"
     )
-    assert(!typeChecks("hmacKey.seal(boilerplate.Slice.empty)"), "an HMAC key must not seal")
-    assert(!typeChecks("macRing.seal(boilerplate.Slice.empty)"), "a MAC keyring must not seal")
-    assert(!typeChecks("xPriv.sign(boilerplate.Slice.empty)"), "X25519 must not sign")
-    assert(!typeChecks("edPriv.agree(edPub)"), "an Ed25519 key cannot agree")
-    assert(!typeChecks("xPriv.agree(edPub)"), "X25519/Ed25519 are unrelated types")
-    assert(!typeChecks("p256Priv.agree(p384Pub)"), "curve mismatch must not typecheck")
-    assert(!typeChecks("ecPub.sign(boilerplate.Slice.empty)"), "a public key must not sign")
-    assert(!typeChecks("p256Priv.sign(boilerplate.Slice.empty, Sha1)"), "Sha1 is outside Sha2")
-    assert(!typeChecks("rsaPriv.sign(boilerplate.Slice.empty)"), "RSA signing requires an explicit padding scheme")
-    assert(!typeChecks("aeadKey.open(box128)"), "a box sealed under another algorithm must not open")
-    assert(!typeChecks("val k: SecretKey[AesGcm256] = aeadKey128"), "algorithm tags are invariant")
-    assert(!typeChecks("edPub.verify(boilerplate.Slice.empty, p256Sig)"), "signature tags thread the family")
-    assert(!typeChecks("edPub.verify(boilerplate.Slice.empty, macTag)"), "a MAC tag is not an Ed25519 signature")
-    assert(!typeChecks("kemPriv.sign(boilerplate.Slice.empty)"), "a KEM key must not sign")
-    assert(!typeChecks("kemPriv.agree(kemPub)"), "KEM is encapsulation, not agreement")
-    assert(!typeChecks("ecPub.encapsulate"), "encapsulation exists only for KEM algorithms")
-    assert(!typeChecks("aeadKey.raw"), "symmetric keys have no raw export")
-    assert(!typeChecks("edPriv.raw"), "nor does a private key: export is the typed, backend-decided path")
-  }
-
-  test("equality is available exactly where value semantics are real") {
-    assert(typeChecks("AeadLimits(1, 1, 1) == AeadLimits(1, 1, 1)"), "limits compare by their integers")
-    assert(!typeChecks("def d: Digest = ???; d == d"), "a digest does not, because the array behind it would compare by reference")
-    assert(!typeChecks("aeadKey == aeadKey"), "nor does a carrier, whose comparison has no meaning any consumer asked for")
-    assert(
-      !typeChecks("def b: PEM.Block = ???; b == b"),
-      "nor a PEM block, whose DER field would compare by reference and make a decode round-trip unequal to itself"
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PrivateKey[RSA]) = k.sign(bytes("x"), Scheme.RSAPSS(SHA256))
+    """))
+    refused(typeCheckErrors("""
+      import kufuli.*
+      val k = RSA.generate()
+    """),
+            "RSA.Size"
     )
   }
 
-  test("the key-material types name only what they can hold, and parsing names the encoding") {
-    assert(!typeChecks("def k: SecretKey[Ed25519] = ???"), "no constructor makes an asymmetric-tagged secret key nameable")
-    assert(!typeChecks("def r: Keyring[Ed25519] = ???"), "a keyring holds symmetric keys alone")
-    assert(typeChecks("def k: SecretKey[HmacSha256] = ???"), "a symmetric tag is nameable")
-    assert(!typeChecks("RSA.fromPkcs8(boilerplate.Slice.empty)"), "parsing lives on the carrier, beside its siblings")
-    assert(typeChecks("PrivateKey.parse(RSA)(PKCS8(boilerplate.Slice.empty))"), "RSA private-key import is where every other family's is")
+  test("SHA-1 is no signature scheme's hash") {
+    refused(typeCheckErrors("""
+      import kufuli.*
+      val s = Scheme.RSAPKCS1(SHA1)
+    """),
+            "Required"
+    )
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      val s = Scheme.RSAPKCS1(SHA256)
+    """))
+  }
+
+  test("a seed door exists only for the families a seed determines") {
+    refused(typeCheckErrors("""
+      import kufuli.*
+      val k = PrivateKey.of(RSA)(bytes("x"))
+    """),
+            "no seed form"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      val k = PrivateKey.of(P256)(bytes("x"))
+    """),
+            "no seed form"
+    )
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      val ks = (PrivateKey.of(Ed25519)(bytes("x")), PrivateKey.of(X25519)(bytes("x")), PrivateKey.of(MLDSA65)(bytes("x")), PrivateKey.of(MLKEM1024)(bytes("x")))
+    """))
+  }
+
+  test("a box of one algorithm does not open under a key of another, and one of its own does") {
+    refused(
+      typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[ChaCha20Poly1305], b: SealedBox[AES256GCM]) = k.open(b, bytes(""))
+    """),
+      "Found"
+    )
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[AES256GCM], b: SealedBox[AES256GCM]) = k.open(b, bytes(""))
+    """))
+  }
+
+  test("each operation is refused on a key type not entitled to it") {
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[AES256GCM]) = k.sign(bytes("x"))
+    """),
+            "sign"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[HMAC[SHA256]]) = k.seal(bytes("x"), bytes(""))
+    """),
+            "seal"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PrivateKey[X25519]) = k.sign(bytes("x"))
+    """),
+            "sign"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PrivateKey[Ed25519], p: PublicKey[Ed25519]) = k.agree(p)
+    """),
+            "agree"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PrivateKey[P256], p: PublicKey[P384]) = k.agree(p)
+    """),
+            "Found"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PublicKey[P256]) = k.encapsulate()
+    """),
+            "encapsulate"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PrivateKey[MLKEM768]) = k.sign(bytes("x"))
+    """),
+            "sign"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: PublicKey[Ed25519], s: Signature[P256]) = k.verify(bytes("x"), s)
+    """),
+            "Found"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[AES256GCM]) = k.raw
+    """),
+            "raw"
+    )
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      def f(e: PrivateKey[Ed25519], x: PrivateKey[X25519], xp: PublicKey[X25519], p: PrivateKey[P256], pp: PublicKey[P256], kp: PublicKey[MLKEM768], ep: PublicKey[Ed25519]) =
+        (e.sign(bytes("x")), x.agree(xp), p.agree(pp), kp.encapsulate(), ep.raw)
+    """))
+  }
+
+  test("algorithm tags are invariant, and a symmetric key holds a symmetric algorithm alone") {
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[AES128GCM]): SecretKey[AES256GCM] = k
+    """),
+            "Found"
+    )
+    refused(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[Ed25519]) = k
+    """),
+            "Type argument"
+    )
+  }
+
+  test("the direct result type compiles without the effect import, and the effect type with it") {
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      def f(k: SecretKey[AES256GCM], b: SealedBox[AES256GCM]): Either[AuthFailed.type, boilerplate.Slice[boilerplate.Write]] = k.open(b, bytes(""))
+    """))
+    compiles(typeCheckErrors("""
+      import kufuli.*
+      import kufuli.effect.given
+      def f(k: SecretKey[AES256GCM], b: SealedBox[AES256GCM]): boilerplate.effect.Eff[AuthFailed.type, boilerplate.Slice[boilerplate.Write]] = k.open(b, bytes(""))
+    """))
   }
 end NegativesSuite

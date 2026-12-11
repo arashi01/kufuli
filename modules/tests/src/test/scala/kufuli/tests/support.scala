@@ -21,14 +21,32 @@
 package kufuli.tests
 
 import boilerplate.ErrorTest
+import boilerplate.Read
+import boilerplate.Slice
+import boilerplate.codec
 import boilerplate.effect.Eff
 import cats.effect.IO
 
 object support:
+  def bytes(s: String): Slice[Read] = Slice.of(s.getBytes("UTF-8").nn)
+  def unhex(s: String): Array[Byte] = codec.Hex.decode(s).fold(e => throw IllegalArgumentException(e.getMessage), identity) // scalafix:ok DisableSyntax.throw; test vectors are literals
+  def hex(s: String): Slice[Read] = Slice.of(unhex(s))
+  def hexOf(s: Slice[Read]): String = codec.Hex.encode(s)
+  def b64u(s: String): Slice[Read] =
+    Slice.of(codec.Base64Url.decode(s).fold(e => throw IllegalArgumentException(e.getMessage), identity)) // scalafix:ok DisableSyntax.throw; test vectors are literals
+  def same(a: Slice[Read], b: Slice[Read]): Boolean = a.contentEquals(b)
+
+  /** A Right the case itself established; a Left fails the case where its setup refused. */
+  def got[E, A](e: Either[E, A]): A = e.fold(l => throw AssertionError("case setup refused: " + String.valueOf(l)), identity) // scalafix:ok DisableSyntax.throw; a refused setup is the case's failure
+
   def expectRight[E <: Throwable, A](label: String)(e: Eff[E, A])(using ErrorTest[E]): IO[A] =
     e.either.absolve.flatMap {
       case Right(a)  => IO.pure(a)
       case Left(err) => IO.raiseError(new AssertionError(s"$label: unexpected error $err"))
     }
+  @scala.annotation.targetName("expectRightEither")
+  def expectRight[E, A](label: String)(e: Either[E, A]): IO[A] =
+    IO.fromEither(e.left.map(err => new AssertionError(s"$label: unexpected error $err")))
   def check(cond: Boolean, label: String): IO[Unit] =
     if cond then IO.unit else IO.raiseError(new AssertionError(label))
+end support

@@ -28,8 +28,6 @@ import boilerplate.Slice
 import boilerplate.effect.UEff
 import cats.effect.IO
 
-import kufuli.guard
-
 @extern
 private[password] object argon2ffi:
   def argon2id_hash_raw(
@@ -45,9 +43,9 @@ private[password] object argon2ffi:
 end argon2ffi
 
 private[kufuli] trait Argon2Platform:
-  given Argon2 = new Argon2:
+  given argon2: Argon2 = new Argon2:
     private[kufuli] def hash(password: Slice[Read], salt: Slice[Read], params: Argon2Params, length: Int): UEff[Array[Byte]] =
-      guard(IO.blocking {
+      IO.blocking {
         val out = new Array[Byte](length)
         val rc = argon2ffi.argon2id_hash_raw(
           params.iterations.toUInt,
@@ -60,9 +58,8 @@ private[kufuli] trait Argon2Platform:
           Slice.of(out).unsafePtr,
           length.toCSize
         )
-        // Inputs are pre-validated, so a non-zero return is an anomaly; guard sanitises the raise so
-        // the password never surfaces.
+        // Inputs are validated before this call, so a non-zero return is an anomaly, raised.
         if rc != 0 then throw new IllegalStateException("argon2id primitive failed unexpectedly") // scalafix:ok DisableSyntax.throw
         out
-      })
+      }
 end Argon2Platform
